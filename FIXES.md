@@ -1,7 +1,7 @@
 # Fixes not upstream yet
 
-This fork carries 264 fix and feature commits that upstream elephc (`2d78d2217a`) does not have.
-15 of them are in an open pull request on [illegalstudio/elephc](https://github.com/illegalstudio/elephc/pulls); the rest are not sent.
+This fork carries 268 fix and feature commits that upstream elephc (`00cd53442e`) does not have.
+10 of them are in an open pull request on [illegalstudio/elephc](https://github.com/illegalstudio/elephc/pulls); the rest are not sent.
 The list should shrink: a row leaves when upstream merges the fix, or fixes the same bug its own way,
 and the fork drops its copy at the next sync.
 
@@ -176,7 +176,7 @@ Generated from `git log upstream/main..main` and our upstream pull requests. Do 
 | [`716ca3e6e5`](https://github.com/Ignibyte/aic_compiler/commit/716ca3e6e5) | fix | - | widen a function-local hash before a write of another value type | not sent |
 | [`77b1cd6c39`](https://github.com/Ignibyte/aic_compiler/commit/77b1cd6c39) | feat | - | add flush(), a no-op over elephc's unbuffered writes | [#1942](https://github.com/illegalstudio/elephc/pull/1942) |
 | [`3af2ba7d5e`](https://github.com/Ignibyte/aic_compiler/commit/3af2ba7d5e) | fix | - | dispatch a method only the narrowed class declares on the runtime class | not sent |
-| [`209e45918e`](https://github.com/Ignibyte/aic_compiler/commit/209e45918e) | fix | - | keep WeakMap's retire loop off a user get() method | [#1947](https://github.com/illegalstudio/elephc/pull/1947) |
+| [`209e45918e`](https://github.com/Ignibyte/aic_compiler/commit/209e45918e) | fix | - | keep WeakMap's retire loop off a user get() method | not sent |
 | [`f19e4ed777`](https://github.com/Ignibyte/aic_compiler/commit/f19e4ed777) | fix | - | warn for a nested append's key reads once and before the right-hand side | not sent |
 | [`9dab31e876`](https://github.com/Ignibyte/aic_compiler/commit/9dab31e876) | fix | - | send queued headers on flush() under --web | [#1942](https://github.com/illegalstudio/elephc/pull/1942) |
 | [`35a34cc4fd`](https://github.com/Ignibyte/aic_compiler/commit/35a34cc4fd) | fix | - | narrow logical operands as PHP flows them, and merge [] into any array | not sent |
@@ -189,16 +189,16 @@ Generated from `git log upstream/main..main` and our upstream pull requests. Do 
 | [`9c20a3a6f1`](https://github.com/Ignibyte/aic_compiler/commit/9c20a3a6f1) | fix | - | type a ?? arm of a ternary or match from both of its sides | not sent |
 | [`dd3ea35e10`](https://github.com/Ignibyte/aic_compiler/commit/dd3ea35e10) | fix | - | accept array_merge() with any number of arrays | not sent |
 | [`911bf91cb4`](https://github.com/Ignibyte/aic_compiler/commit/911bf91cb4) | fix | - | type a throw arm of a ternary or ?? as never | not sent |
-| [`f2d7b7acc5`](https://github.com/Ignibyte/aic_compiler/commit/f2d7b7acc5) | fix | - | keep an early-exit narrowing inside its enclosing block | [#1964](https://github.com/illegalstudio/elephc/pull/1964) |
+| [`f2d7b7acc5`](https://github.com/Ignibyte/aic_compiler/commit/f2d7b7acc5) | fix | - | keep an early-exit narrowing inside its enclosing block | not sent |
 | [`e2cda0dc9b`](https://github.com/Ignibyte/aic_compiler/commit/e2cda0dc9b) | fix | - | narrow mixed with is_array() and a for body by its condition | not sent |
-| [`9535ad1a5a`](https://github.com/Ignibyte/aic_compiler/commit/9535ad1a5a) | fix | - | keep an early-exit narrowing inside its enclosing block | [#1964](https://github.com/illegalstudio/elephc/pull/1964) |
+| [`9535ad1a5a`](https://github.com/Ignibyte/aic_compiler/commit/9535ad1a5a) | fix | - | keep an early-exit narrowing inside its enclosing block | not sent |
 | [`497adec117`](https://github.com/Ignibyte/aic_compiler/commit/497adec117) | fix | - | narrow a mixed value with is_array() | [#1964](https://github.com/illegalstudio/elephc/pull/1964) |
 | [`43d5ba2f9a`](https://github.com/Ignibyte/aic_compiler/commit/43d5ba2f9a) | fix | - | check a mixed value at array and class parameter and return boundaries | not sent |
 | [`18ad2bd538`](https://github.com/Ignibyte/aic_compiler/commit/18ad2bd538) | fix | - | undo kept narrowings per switch case and try body; keep them after a do-while body | not sent |
 | [`1957c203a7`](https://github.com/Ignibyte/aic_compiler/commit/1957c203a7) | fix | - | keep kept narrowings after a try or switch when every path to its end shares them | not sent |
 | [`3491166409`](https://github.com/Ignibyte/aic_compiler/commit/3491166409) | fix | - | preserve every callee-saved register across the --web handler | not sent |
 | [`096a8008fa`](https://github.com/Ignibyte/aic_compiler/commit/096a8008fa) | fix | - | store a nullable int in an indexed array as Mixed | not sent |
-| [`cfcd2f3b70`](https://github.com/Ignibyte/aic_compiler/commit/cfcd2f3b70) | fix | - | check catches and finally without a try body's kept facts | [#1964](https://github.com/illegalstudio/elephc/pull/1964) |
+| [`cfcd2f3b70`](https://github.com/Ignibyte/aic_compiler/commit/cfcd2f3b70) | fix | - | check catches and finally without a try body's kept facts | not sent |
 | [`2ca93b5254`](https://github.com/Ignibyte/aic_compiler/commit/2ca93b5254) | fix | - | keep the switch tail after a case with a nested break | not sent |
 | [`64f64d1b20`](https://github.com/Ignibyte/aic_compiler/commit/64f64d1b20) | fix | - | call the runtime class's __toString() and count() implicitly | not sent |
 | [`17eeb1bd04`](https://github.com/Ignibyte/aic_compiler/commit/17eeb1bd04) | fix | - | round number_format() halves away from zero | not sent |
@@ -232,7 +232,7 @@ Generated from `git log upstream/main..main` and our upstream pull requests. Do 
 | [`ce82c9391a`](https://github.com/Ignibyte/aic_compiler/commit/ce82c9391a) | fix | - | check a strict caller's string argument without staging it | not sent |
 | [`efe8f97792`](https://github.com/Ignibyte/aic_compiler/commit/efe8f97792) | fix | - | satisfy a declared Stringable with an implicit Stringable class | [#2213](https://github.com/illegalstudio/elephc/pull/2213) |
 | [`7e00df7dcc`](https://github.com/Ignibyte/aic_compiler/commit/7e00df7dcc) | fix | - | unite a declared array operand of + with any array | [#2217](https://github.com/illegalstudio/elephc/pull/2217) |
-| [`1e12f37684`](https://github.com/Ignibyte/aic_compiler/commit/1e12f37684) | fix | - | release an owned sprintf format after the call | [#2209](https://github.com/illegalstudio/elephc/pull/2209) |
+| [`1e12f37684`](https://github.com/Ignibyte/aic_compiler/commit/1e12f37684) | fix | - | release an owned sprintf format after the call | not sent |
 | [`089c152e31`](https://github.com/Ignibyte/aic_compiler/commit/089c152e31) | fix | - | map a hash of objects or mixed values, and a list of objects | [#2212](https://github.com/illegalstudio/elephc/pull/2212) |
 | [`6774b2aaef`](https://github.com/Ignibyte/aic_compiler/commit/6774b2aaef) | fix | - | convert a weak scalar argument at a builtin's string parameter | [#2214](https://github.com/illegalstudio/elephc/pull/2214) |
 | [`bcbc9866fe`](https://github.com/Ignibyte/aic_compiler/commit/bcbc9866fe) | fix | - | take any array operand in array_intersect_key() and array_diff_key() | not sent |
@@ -272,4 +272,8 @@ Generated from `git log upstream/main..main` and our upstream pull requests. Do 
 | [`dea39ce97a`](https://github.com/Ignibyte/aic_compiler/commit/dea39ce97a) | fix | - | keep a callable parameter's signature per call site | not sent |
 | [`6e8dcb7200`](https://github.com/Ignibyte/aic_compiler/commit/6e8dcb7200) | fix | - | a DateTime takes the zone its string gives | not sent |
 | [`c2882701d4`](https://github.com/Ignibyte/aic_compiler/commit/c2882701d4) | fix | - | a merge of constant-array element reads keeps the element type | [#2590](https://github.com/illegalstudio/elephc/pull/2590) |
-| [`de46382ea7`](https://github.com/Ignibyte/aic_compiler/commit/de46382ea7) | feat | - | bitwise operators on strings apply byte by byte | [#2591](https://github.com/illegalstudio/elephc/pull/2591) |
+| [`8909496629`](https://github.com/Ignibyte/aic_compiler/commit/8909496629) | fix | - | end line comments at ?>, read a close tag before a switch's first case, keep private-use HTML bytes | not sent |
+| [`026959aa01`](https://github.com/Ignibyte/aic_compiler/commit/026959aa01) | fix | - | merge through the boxed path when the checker typed array_merge() as array | not sent |
+| [`20d49b8599`](https://github.com/Ignibyte/aic_compiler/commit/20d49b8599) | fix | - | let a widened override's dispatch check its argument before main's guards | not sent |
+| [`f1f8606180`](https://github.com/Ignibyte/aic_compiler/commit/f1f8606180) | fix | - | tail-call the numeric helpers by unconditional branches on AArch64 | [#2217](https://github.com/illegalstudio/elephc/pull/2217) |
+| [`e1786e7f45`](https://github.com/Ignibyte/aic_compiler/commit/e1786e7f45) | fix | - | convert an interface-typed value to string in an eval program | not sent |
