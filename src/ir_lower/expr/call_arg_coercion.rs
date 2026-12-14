@@ -1920,6 +1920,13 @@ fn guard_union_argument(
     {
         return value;
     }
+    // Fork (#52): an override binds this argument in other storage, so the declaration in `sig`
+    // is not the one that checks it; the body the receiver's runtime class runs does.
+    if argument_callee(ctx).is_none()
+        && argument_dispatch(ctx).is_some_and(|dispatch| dispatch.params.contains(&index))
+    {
+        return value;
+    }
     // Compiler-injected classes implement PHP's internal argument coercion (including the
     // weak-mode `null` deprecation) in their own bodies; the caller-side union guard would
     // otherwise reject a value PHP accepts. Strict mode still checks them exactly.
@@ -2351,6 +2358,23 @@ pub(super) fn coerce_operands_to_params_with_checks(
                 .map(|_| source)
         })
         .collect::<Vec<_>>();
+    // Fork (#52): an argument some override binds in other storage is checked by the body the
+    // receiver's runtime class runs, so the declared signature's guard must not claim it first.
+    let fork_callee = argument_callee(ctx);
+    let fork_dispatch = fork_callee.is_none().then(|| argument_dispatch(ctx)).flatten();
+    let fork_dispatched = (0..limit)
+        .map(|index| fork_dispatch.as_ref().is_some_and(|dispatch| {
+            !sig.ref_params.get(index).copied().unwrap_or(false)
+                && dispatched_argument_guards::dispatched_argument_needs_check(
+                    dispatch, index, &ctx.builder.value_php_type(operands[index]),
+                )
+        }))
+        .collect::<Vec<_>>();
+    let needs_guard = needs_guard
+        .into_iter()
+        .enumerate()
+        .map(|(index, guard)| guard.filter(|_| !fork_dispatched[index]))
+        .collect::<Vec<_>>();
     let check_callables = object_checks.iter().any(|check| !check.callable)
         || needs_guard.iter().any(Option::is_some);
     let reference_check = |index: usize| object_checks.iter()
@@ -2362,16 +2386,6 @@ pub(super) fn coerce_operands_to_params_with_checks(
         .map(|index| positional && needs_guard[index].is_some())
         .collect::<Vec<_>>();
     // Fork: the argument guard (`scalar_argument_guards`) binds what upstream's guard declines.
-    let fork_callee = argument_callee(ctx);
-    let fork_dispatch = fork_callee.is_none().then(|| argument_dispatch(ctx)).flatten();
-    let fork_dispatched = (0..limit)
-        .map(|index| needs_guard[index].is_none() && fork_dispatch.as_ref().is_some_and(|dispatch| {
-            !sig.ref_params.get(index).copied().unwrap_or(false)
-                && dispatched_argument_guards::dispatched_argument_needs_check(
-                    dispatch, index, &ctx.builder.value_php_type(operands[index]),
-                )
-        }))
-        .collect::<Vec<_>>();
     let fork_checked = (0..limit)
         .map(|index| fork_callee.as_ref().filter(|_| needs_guard[index].is_none()).and_then(|_| {
             scalar_argument_guards::checked_scalar_parameter(
