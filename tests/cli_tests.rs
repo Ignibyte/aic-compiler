@@ -384,11 +384,8 @@ fn help_outputs_end_with_exactly_one_newline() {
 #[test]
 fn unknown_commands_and_legacy_forms_are_guided() {
     usage_error(&["frobnicate"], "Unknown command: frobnicate");
-    usage_error(&["app.php"], "did you mean `elephc build app.php`");
-    usage_error(
-        &["--check", "my app.php"],
-        "did you mean `elephc build --check 'my app.php'`",
-    );
+    // Fork: the legacy forms (`elephc app.php`, `elephc --check app.php`) still build, for
+    // AIC's gates and released tooling, so they are not usage errors here (see `cli.rs`).
 }
 
 /// Usage errors point at the help surface that can actually solve them.
