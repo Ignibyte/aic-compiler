@@ -209,6 +209,69 @@ fn with_bcmath_reports_extension_loaded() {
     assert_eq!(run_binary(&bin), "yes");
 }
 
+/// Verifies a bridge-free program does not report ftp merely because its names are known,
+/// even when it reads the predefined `FTP_*` constants.
+#[test]
+fn unused_ftp_reports_extension_not_loaded() {
+    let dir = make_test_dir("ext_no_ftp");
+    let src = "<?php echo FTP_BINARY, '|', extension_loaded('ftp') ? 'yes' : 'no';";
+    let bin = compile_with_flags(&dir, src, "app", &[]);
+    assert_eq!(run_binary(&bin), "2|no");
+}
+
+/// Verifies naming an `ftp_*` function auto-links the bridge and exposes its extension name.
+#[test]
+fn ftp_usage_reports_ftp_extension_loaded() {
+    let dir = make_test_dir("ext_ftp_auto");
+    let src = "<?php echo function_exists('ftp_connect') ? 'fn' : 'none', '|', \
+               extension_loaded('ftp') ? 'yes' : 'no', '|', \
+               in_array('ftp', get_loaded_extensions(), true) ? 'listed' : 'unlisted';";
+    let bin = compile_with_flags(&dir, src, "app", &[]);
+    assert_eq!(run_binary(&bin), "fn|yes|listed");
+}
+
+/// Verifies `--with-ftp` reports the extension even when no ftp function is named.
+#[test]
+fn with_ftp_reports_extension_loaded() {
+    let dir = make_test_dir("ext_ftp_forced");
+    let src = "<?php echo extension_loaded('ftp') ? 'yes' : 'no';";
+    let bin = compile_with_flags(&dir, src, "app", &["--with-ftp"]);
+    assert_eq!(run_binary(&bin), "yes");
+}
+
+/// Verifies a bridge-free program does not report readline merely because its constant is
+/// predefined. The name is built from two literals: the bare literal `'readline'` names
+/// the `readline()` function, which links the bridge.
+#[test]
+fn unused_readline_reports_extension_not_loaded() {
+    let dir = make_test_dir("ext_no_readline");
+    let src = "<?php echo READLINE_LIB, '|', extension_loaded('read' . 'line') ? 'yes' : 'no';";
+    let bin = compile_with_flags(&dir, src, "app", &[]);
+    assert_eq!(run_binary(&bin), "readline|no");
+}
+
+/// Verifies naming a `readline*` function auto-links the bridge and exposes its extension
+/// name.
+#[test]
+fn readline_usage_reports_readline_extension_loaded() {
+    let dir = make_test_dir("ext_readline_auto");
+    let src = "<?php echo function_exists('readline_info') ? 'fn' : 'none', '|', \
+               extension_loaded('readline') ? 'yes' : 'no', '|', \
+               in_array('readline', get_loaded_extensions(), true) ? 'listed' : 'unlisted';";
+    let bin = compile_with_flags(&dir, src, "app", &[]);
+    assert_eq!(run_binary(&bin), "fn|yes|listed");
+}
+
+/// Verifies `--with-readline` reports the extension even when no readline function is
+/// named.
+#[test]
+fn with_readline_reports_extension_loaded() {
+    let dir = make_test_dir("ext_readline_forced");
+    let src = "<?php echo extension_loaded('read' . 'line') ? 'yes' : 'no';";
+    let bin = compile_with_flags(&dir, src, "app", &["--with-readline"]);
+    assert_eq!(run_binary(&bin), "yes");
+}
+
 /// Verifies a program that auto-detects PDO usage (no `--with-pdo`) reports the PDO
 /// extension from the injected PHP surface — and does NOT report mysqli, even though
 /// both surfaces link the same `elephc_pdo` archive. Guards the surface-based

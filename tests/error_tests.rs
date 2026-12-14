@@ -95,16 +95,26 @@ fn check_source_with_defines_and_options(
     let ast = elephc::curl_prelude::inject_if_used(ast, false, &mut prelude_inventory);
     let ast = elephc::xml_prelude::inject_if_used(ast, false, &mut prelude_inventory);
     let ast = elephc::fileinfo_prelude::inject_if_used(ast, false, &mut prelude_inventory);
+    let ast = elephc::ftp_prelude::inject_if_used(ast, false, &mut prelude_inventory);
+    let ast = elephc::readline_prelude::inject_if_used(ast, false, &mut prelude_inventory);
+    let ast = elephc::pgsql_prelude::inject_if_used(ast, false, &mut prelude_inventory);
     let ast = elephc::tokenizer_prelude::inject_if_used_with_web(ast, false, 134_217_728, false, &mut prelude_inventory);
     let ast = elephc::pcre_prelude::inject_if_used(ast, false, &mut prelude_inventory);
     let ast = elephc::dom_html_prelude::inject_if_used(ast, false, &mut prelude_inventory);
+    // The curl prelude's OpenBaseDir guard reads ini_get/ini_set; the ini wrappers are
+    // pay-for-use prelude functions the production pipeline injects for a program that
+    // references them (here: through the curl prelude itself).
+    let ast = elephc::opcache_prelude::inject_ini_wrappers(
+        ast,
+        elephc::web_prelude::PhpVersion::default(),
+        &elephc::codegen_support::ini_overrides(),
+        &mut prelude_inventory,
+    );
     let ast = elephc::name_resolver::resolve(ast).map_err(|e| e.message.clone())?;
     // Mirrors `pipeline::compile`: the object-cast prelude is injected past name resolution,
     // so a `(object)` cast has the helper it is lowered to and a program that declares that
     // helper's own name is rejected here rather than reaching the checker as a duplicate.
     let ast = elephc::object_cast_prelude::inject_if_used(ast, &mut prelude_inventory)
-        .map_err(|e| e.message.clone())?;
-    let ast = elephc::stdlib_prelude::inject_if_used(ast, &mut prelude_inventory)
         .map_err(|e| e.message.clone())?;
     // Mirrors `pipeline::compile`: `func_num_args`/`func_get_args`/`func_get_arg` are
     // desugared into a hidden variadic parameter plus plain PHP before the checker runs, so
@@ -141,12 +151,14 @@ fn check_source_full(src: &str) -> Result<elephc::types::CheckResult, elephc::er
     let ast = elephc::curl_prelude::inject_if_used(ast, false, &mut prelude_inventory);
     let ast = elephc::xml_prelude::inject_if_used(ast, false, &mut prelude_inventory);
     let ast = elephc::fileinfo_prelude::inject_if_used(ast, false, &mut prelude_inventory);
+    let ast = elephc::ftp_prelude::inject_if_used(ast, false, &mut prelude_inventory);
+    let ast = elephc::readline_prelude::inject_if_used(ast, false, &mut prelude_inventory);
+    let ast = elephc::pgsql_prelude::inject_if_used(ast, false, &mut prelude_inventory);
     let ast = elephc::tokenizer_prelude::inject_if_used_with_web(ast, false, 134_217_728, false, &mut prelude_inventory);
     let ast = elephc::pcre_prelude::inject_if_used(ast, false, &mut prelude_inventory);
     let ast = elephc::dom_html_prelude::inject_if_used(ast, false, &mut prelude_inventory);
     let ast = elephc::name_resolver::resolve(ast)?;
     let ast = elephc::object_cast_prelude::inject_if_used(ast, &mut prelude_inventory)?;
-    let ast = elephc::stdlib_prelude::inject_if_used(ast, &mut prelude_inventory)?;
     let ast = elephc::func_args::desugar(ast)?;
     let ast = elephc::optimize::fold_constants(ast);
     let (_, result) = elephc::generics::monomorphize(ast, |program, bounds| {
@@ -378,6 +390,8 @@ mod array_builtins;
 mod nested_write_review;
 #[path = "error_tests/registry_arity.rs"]
 mod registry_arity;
+#[path = "error_tests/ini_config.rs"]
+mod ini_config;
 #[path = "error_tests/memory_metrics.rs"]
 mod memory_metrics;
 #[path = "error_tests/callables.rs"]
@@ -534,3 +548,11 @@ mod fileinfo;
 
 #[path = "error_tests/filter.rs"]
 mod filter;
+
+#[path = "error_tests/ftp.rs"]
+mod ftp;
+#[path = "error_tests/readline.rs"]
+mod readline;
+
+#[path = "error_tests/pgsql.rs"]
+mod pgsql;

@@ -26,20 +26,21 @@ code should guard failed opens before using the handle.
 |---|---|---|
 | `fopen()` | `fopen($filename, $mode, $use_include_path = false, $context = null): resource\|false` | Open a file, wrapper URL, socket-like wrapper, or temporary/memory stream. Modes `r`, `w`, `a`, `r+`, `w+`, and `a+` are supported. The optional args are evaluated in source order; v1 consumers still read options from the single global stream-context slot. |
 | `fclose()` | `fclose(resource $handle): bool` | Close a stream. Closing a `phar://` write stream finalizes the archive, and closing a filtered stream runs pending filter cleanup such as user-filter `onClose()`. |
-| `fread()` | `fread(resource $handle, $length): string` | Read up to `$length` bytes. Attached read filters and user-wrapper `stream_read()` methods are honored. |
+| `fread()` | `fread(resource $handle, $length): string` | Read up to `$length` bytes. Like PHP, a plain file (including `tmpfile()`, `php://memory` and `php://temp`) is read until `$length` bytes arrive or the file ends, so a short read leaves `feof()` true; pipes, sockets, `STDIN` and other `php://` descriptor streams return after one read without setting EOF. Attached read filters and user-wrapper `stream_read()` methods are honored. |
 | `fwrite()` | `fwrite(resource $handle, $data): int` | Write bytes and return the byte count. Attached write filters and user-wrapper `stream_write()` methods are honored. |
+| `fputs()` | `fputs(resource $handle, $data): int` | Alias of `fwrite()` |
 | `fprintf()` | `fprintf(resource $handle, string $format, ...$values): int` | Format like `sprintf()` and write to the stream. |
 | `vfprintf()` | `vfprintf(resource $handle, string $format, array $values): int` | Like `fprintf()`, with format values supplied as an array. |
 | `fscanf()` | `fscanf(resource $handle, string $format): array` | Read one line and parse it with the `sscanf()` engine. v1 supports the two-argument array-returning form and conversions `%d`, `%f`, `%s`, and `%%`. |
 | `fgets()` | `fgets(resource $handle, int $length = null): string\|false` | Read a line until newline, EOF, or `$length`; returns `false` at EOF. |
 | `fgetc()` | `fgetc(resource $handle): string\|false` | Read one byte, or `false` at EOF/failure. |
-| `feof()` | `feof(resource $handle): bool` | Report whether the stream is at EOF. |
+| `feof()` | `feof(resource $handle): bool` | Report whether a read has hit the end of the stream (a zero-byte read, or a short plain-file `fread()`); `fseek()`/`rewind()` clear it. |
 | `fseek()` | `fseek(resource $handle, $offset [, $whence]): int` | Seek a stream. User wrappers route through `stream_seek()`. |
 | `ftell()` | `ftell(resource $handle): int` | Return the current stream position. User wrappers route through `stream_tell()`. |
 | `rewind()` | `rewind(resource $handle): bool` | Seek to the start of the stream. |
-| `fgetcsv()` | `fgetcsv(resource $handle [, $sep]): array\|false` | Read and parse one CSV line, or `false` at end of file — the arm that terminates the manual's `while (($row = fgetcsv($h)) !== false)` loop; an empty CSV line still returns an array. User wrappers are read through `stream_read()`. |
-| `fputcsv()` | `fputcsv(resource $handle, $fields [, $sep]): int` | Format and write one CSV line. User wrappers are written through `stream_write()`. |
-| `readline()` | `readline([$prompt]): string` | Read a line from standard input. |
+| `fgetcsv()` | `fgetcsv(resource $handle [, ?int $length, $sep, $enclosure, $escape]): array\|false` | Read and parse one CSV record, or `false` at end of file — the arm that terminates the manual's `while (($row = fgetcsv($h)) !== false)` loop. A blank line still returns an array. A quoted field that spans lines keeps reading, and `$length` caps only the first line read. Shares its parser and `\ValueError` checks with `str_getcsv()`. Omitting `$escape` raises PHP 8.4's deprecation. User wrappers are read through `stream_read()`. |
+| `fputcsv()` | `fputcsv(resource $handle, array $fields [, $sep, $enclosure, $escape, $eol]): int` | Format and write one CSV record of string fields, followed by `$eol` (default `"\n"`), in a single write. A field is quoted when it contains the separator, enclosure or escape character, a space, a tab, `\r` or `\n`. User wrappers are written through `stream_write()`. |
+| `readline()` | `readline(?string $prompt = null): string\|false` | Read a line from standard input, with line editing on a terminal; `false` at end of input. See [Readline](readline.md). |
 | `readfile()` | `readfile($filename): int\|false` | Open a path or wrapper URL, stream it to stdout, and return copied bytes; returns `false` when open fails. |
 | `fpassthru()` | `fpassthru(resource $handle): int` | Stream the remaining bytes of an open handle to stdout, returning `-1` on read failure. |
 | `stream_get_contents()` | `stream_get_contents(resource $handle, ?int $length = null, int $offset = -1): string\|false` | Read remaining bytes from the stream. `$offset >= 0` seeks there first (seekable streams / user wrappers via `stream_seek()`) and returns `false` if that seek fails; a finite `$length` reads at most that many bytes (a `null`/negative `$length` reads to EOF). The bounded form loops through `fread` until it fills `$length`, reaches EOF, or receives an empty read. |
@@ -60,6 +61,7 @@ granularity.
 
 `stream_set_read_buffer()` and `stream_set_write_buffer()` return `0`. elephc
 streams are unbuffered, so the accepted buffer size does not change behavior.
+`set_file_buffer()` is an alias of `stream_set_write_buffer()`.
 
 ## Built-in wrappers
 
@@ -287,8 +289,8 @@ milestones, `$message`, `$message_code`, and `$bytes_max` are deferred.
 | Function | Signature | Description |
 |---|---|---|
 | `stream_get_filters()` | `stream_get_filters(): array` | Return built-in filters: `string.toupper`, `string.tolower`, `string.rot13`, `string.strip_tags`, `convert.base64-encode`, `convert.base64-decode`, `convert.quoted-printable-encode`, `convert.quoted-printable-decode`, `convert.iconv.*`, `dechunk`, `zlib.deflate`, `zlib.inflate`, `bzip2.compress`, and `bzip2.decompress`. Compiled code also includes currently registered user filter patterns; eval filter registration remains a compatibility stub. |
-| `stream_filter_append()` | `stream_filter_append(resource $stream, string $filtername, int $read_write = STREAM_FILTER_ALL, mixed $params = null): resource\|false` | Attach a built-in or user-registered filter. `STREAM_FILTER_READ`, `STREAM_FILTER_WRITE`, and `STREAM_FILTER_ALL` select directions. |
-| `stream_filter_prepend()` | `stream_filter_prepend(resource $stream, string $filtername, int $read_write = STREAM_FILTER_ALL, mixed $params = null): resource` | Same behavior as append in v1's one-filter-per-direction model. |
+| `stream_filter_append()` | `stream_filter_append(resource $stream, string $filtername, int $read_write = STREAM_FILTER_ALL, mixed $params = null): resource\|false` | Attach a built-in or user-registered filter. `STREAM_FILTER_READ`, `STREAM_FILTER_WRITE`, and `STREAM_FILTER_ALL` select directions. On a user-wrapper or `phar://` stream it returns `false` without attaching the filter, where PHP applies it. |
+| `stream_filter_prepend()` | `stream_filter_prepend(resource $stream, string $filtername, int $read_write = STREAM_FILTER_ALL, mixed $params = null): resource\|false` | Same behavior as append in v1's one-filter-per-direction model. |
 | `stream_filter_remove()` | `stream_filter_remove(resource $filter): bool` | Remove the attached filter and return `true`. |
 | `stream_filter_register()` | `stream_filter_register(string $filter_name, string $class): bool` | Register a user filter class. Up to 128 registrations are stored; a literal class name is validated at compile time. |
 | `stream_bucket_new()` | `stream_bucket_new(resource $stream, string $data): object` | Create a stdClass-backed bucket with public `data` and `datalen` properties. |
@@ -319,6 +321,7 @@ Classes may extend PHP's `php_user_filter` base class; the fourth
 |---|---|---|
 | `stream_get_wrappers()` | `stream_get_wrappers(): array` | Return built-in wrappers: `file`, `php`, `data`, `ftp`, `http`, `https`, `ftps`, `compress.zlib`, `compress.bzip2`, `phar`, and `glob`. The returned array also includes currently registered user protocols. |
 | `stream_wrapper_register()` | `stream_wrapper_register(string $protocol, string $class, int $flags = 0): bool` | Register a userspace wrapper class for `$protocol://` URLs. Up to 64 registrations are stored. |
+| `stream_register_wrapper()` | `stream_register_wrapper(string $protocol, string $class, int $flags = 0): bool` | Alias of `stream_wrapper_register()` |
 | `stream_wrapper_unregister()` | `stream_wrapper_unregister(string $protocol): bool` | Remove a user-registered wrapper; built-in wrappers cannot be unregistered in v1. |
 | `stream_wrapper_restore()` | `stream_wrapper_restore(string $protocol): bool` | v1 no-op that reports success because built-in wrappers are always present. |
 
@@ -363,14 +366,16 @@ type, or as `mixed`, when returning associative stat arrays with string keys.
 | Function | Signature | Description |
 |---|---|---|
 | `stream_get_transports()` | `stream_get_transports(): array` | Return recognized socket transports: `tcp`, `udp`, `unix`, `udg`, `tls`, `ssl`, `sslv2`, `sslv3`, `tlsv1.0`, `tlsv1.1`, `tlsv1.2`, and `tlsv1.3`. TLS-version names all use rustls default negotiation. |
-| `stream_socket_server()` | `stream_socket_server($address): resource\|false` | Bind a server socket for `[tcp://]host:port`, `udp://host:port`, `unix:///path`, or `udg:///path`. TCP and Unix-stream sockets listen; UDP and Unix-datagram sockets only bind. |
+| `stream_socket_server()` | `stream_socket_server(string $address, mixed &$error_code = null, mixed &$error_message = null): resource\|false` | Bind a server socket for `[tcp://]host:port`, `udp://host:port`, `unix:///path`, or `udg:///path`. TCP and Unix-stream sockets listen; UDP and Unix-datagram sockets only bind. The error outputs are accepted so the arity matches PHP; they are not written back yet. |
 | `stream_socket_client()` | `stream_socket_client($address): resource\|false` | Open a client stream for `[tcp://]host:port`, `udp://host:port`, `unix:///path`, or `udg:///path`. |
 | `stream_socket_accept()` | `stream_socket_accept($socket): resource\|false` | Accept the next pending connection from a listening stream. |
 | `stream_socket_enable_crypto()` | `stream_socket_enable_crypto(resource $stream, bool $enable, int $crypto_method = null, resource $session_stream = null): bool` | Attach TLS to an already-connected TCP fd. `$enable=false` unwinds the session (sends `close_notify` and clears the per-fd TLS handle), leaving the fd a plain TCP socket, then reports `true`; it is a no-op when no session is attached. |
 | `fsockopen()` | `fsockopen(string $hostname, int $port, int &$error_code = null, string &$error_message = null, float $timeout = null): resource\|false` | Open a TCP connection to `$hostname:$port`, writing optional by-reference error outputs. The timeout arg is evaluated but the OS default connect timeout is used in v1. |
 | `pfsockopen()` | `pfsockopen(string $hostname, int $port, int &$error_code = null, string &$error_message = null, float $timeout = null): resource\|false` | Alias of `fsockopen()`; persistent connections are not meaningful for standalone native binaries. |
 | `stream_set_blocking()` | `stream_set_blocking($stream, bool $enable): bool` | Toggle `O_NONBLOCK`. Non-blocking read misses return an empty `fread()` result or `false` from `fgetc()`/`fgets()` without setting EOF. User wrappers route through `stream_set_option(STREAM_OPTION_BLOCKING, ...)`. |
+| `socket_set_blocking()` | `socket_set_blocking($stream, bool $enable): bool` | Alias of `stream_set_blocking()` |
 | `stream_set_timeout()` | `stream_set_timeout($stream, int $seconds, int $microseconds = 0): bool` | Set `SO_RCVTIMEO` on socket streams. User wrappers route through `stream_set_option(STREAM_OPTION_READ_TIMEOUT, ...)`. |
+| `socket_set_timeout()` | `socket_set_timeout($stream, int $seconds, int $microseconds = 0): bool` | Alias of `stream_set_timeout()`. Deprecated since PHP 8.5: under `--php 8.5` and later every call, compiled or inside `eval()`, reports `E_DEPRECATED` |
 | `stream_select()` | `stream_select(array &$read, array &$write, array &$except, int $seconds, int $microseconds = 0): int` | Wait until stream arrays are ready and rewrite each array to its ready subset. Descriptors `0..1023` are selectable (`FD_SETSIZE`, as in PHP); a descriptor of 1024 or more is skipped, where PHP warns and returns `false`. User wrappers are selectable when `stream_cast(STREAM_CAST_FOR_SELECT)` returns a real stream resource. |
 | `stream_socket_shutdown()` | `stream_socket_shutdown($stream, int $mode): bool` | Shut down socket reads (`0`), writes (`1`), or both (`2`). |
 | `stream_socket_sendto()` | `stream_socket_sendto($socket, string $data, int $flags = 0, string $address = ""): int\|false` | Send bytes to the connected peer or to an explicit datagram address. |
@@ -379,9 +384,73 @@ type, or as `mixed`, when returning associative stat arrays with string keys.
 | `stream_socket_pair()` | `stream_socket_pair(int $domain, int $type, int $protocol): array` | Create a pair of connected socket streams, for example `STREAM_PF_UNIX`, `STREAM_SOCK_STREAM`, `0`. |
 | `popen()` | `popen(string $command, string $mode): resource\|false` | Open a pipe to a process in read (`"r"`) or write (`"w"`) mode. |
 | `pclose()` | `pclose($handle): int` | Close a process pipe and return its termination status. |
+| `proc_open()` | `proc_open(array\|string $command, array $descriptor_spec, &$pipes, ?string $cwd = null, ?array $env_vars = null, ?array $options = null): resource\|false` | Spawn a command with a descriptor table; `$pipes` receives the parent ends of every `pipe` descriptor as ordinary streams. See [Processes](#processes-with-proc_open). |
+| `proc_get_status()` | `proc_get_status($process): array` | PHP 8.5's nine-key status array (`command`, `pid`, `cached`, `running`, `signaled`, `stopped`, `exitcode`, `termsig`, `stopsig`). |
+| `proc_close()` | `proc_close($process): int` | Close the remaining pipes, wait for the child, and return its exit code (`-1` when it can no longer be waited for). |
+| `proc_terminate()` | `proc_terminate($process, int $signal = 15): bool` | Send a signal to the child. |
+| `proc_nice()` | `proc_nice(int $priority): bool` | Change the current process's priority. |
 
 Socket addresses use `[tcp://]host:port`, `udp://host:port`, `unix:///path`, or
 `udg:///path`. Host names are resolved through the system resolver to IPv4.
+
+## Processes with proc_open()
+
+`proc_open()` spawns with `posix_spawn` (`posix_spawnp` for an array command, which
+runs without a shell; a string command runs as `/bin/sh -c`), exactly as PHP 8.5 does on
+macOS and Linux, so a command that cannot be started is PHP's
+`proc_open(): posix_spawn() failed: ...` warning plus `false`. Descriptor specs accept
+`['pipe', 'r'|'w']`, `['file', $path, $mode]`, `['null']`, `['redirect', $n]`,
+`['socket']` (a Unix-domain socket pair whose parent end lands in `$pipes`) and an
+open stream resource (a file, a socket, a pipe from an earlier `proc_open()`, or a
+variable holding `STDIN`/`STDOUT`/`STDERR`). A `file` spec's path goes through PHP's
+stream wrappers: `file://` URLs, `php://stdin`/`stdout`/`stderr`/`fd/N`, `php://temp` and
+`data:` URLs reach the child as descriptors, while `php://memory`, `php://output`,
+`php://input`, `php://filter` and `compress.zlib://` fail with PHP's "cannot represent"
+warnings. The pipes are ordinary streams:
+`fread()`, `fwrite()`, `fgets()`, `stream_get_contents()`, `stream_set_blocking()`,
+`stream_select()`, `feof()` and `fclose()` all work on them. `$cwd` and `$env_vars` apply
+to the child, and an `$env_vars` array replaces the environment. `$options` is accepted
+and ignored, as on every non-Windows PHP.
+
+`proc_get_status()` follows PHP 8.3+'s cached exit code: once the child's normal exit has
+been observed it is reported again by later calls (`cached` is `true`) and returned by
+`proc_close()`. A signal death is reported once, and `proc_close()` then answers `-1`,
+also as PHP does.
+
+A process resource released without `proc_close()` (it goes out of scope) releases its
+pipes and reaps the child only if it has already exited, as PHP's resource destructor does.
+
+Differences from PHP:
+
+- `['pty']` descriptors raise PHP's `PTY (pseudoterminal) not supported on this system`
+  warning and `proc_open()` answers `false`, as on a PHP build without PTY support.
+- `proc_close()` releases the parent ends of the pipes (the child sees EOF), but the
+  `$pipes` streams still read as open afterwards: each now reads EOF and discards writes,
+  and a later `fclose()` succeeds instead of PHP's `TypeError`. Close them with `fclose()`
+  before `proc_close()`, as PHP's manual recommends.
+- `$pipes` must be a variable (a local, `static`, `global` or by-reference binding). PHP
+  also accepts a property, an array element or a static property
+  (`proc_open($cmd, $spec, $this->pipes)`); elephc rejects those at compile time, so
+  collect the pipes in a variable and assign them afterwards.
+- A `file` spec naming an `http(s)://`, `ftp(s)://`, `phar://`, `zip://` or
+  `compress.bzip2://` URL is opened as a plain file path rather than through that wrapper.
+- `STDIN`/`STDOUT`/`STDERR` written directly inside an array literal that also holds
+  arrays (`[0 => ['pipe', 'r'], 2 => STDERR]`) currently lose their resource type, so
+  pass them through a variable there (`$err = STDERR;`). A spec made only of streams
+  (`[STDIN, STDOUT, STDERR]`) works as written.
+- An open `php://memory` stream passed as a descriptor reaches the child with its
+  contents, where PHP warns `Cannot represent a stream of type MEMORY as a File Descriptor`
+  and returns `false`: elephc backs `php://memory` and `php://temp` with the same temp
+  file. A directory handle gets PHP's `type dir` warning and `false`.
+- Resource ids keep PHP's creation order (the `$pipes` streams, then the process), but
+  a process opened before the program's first `fopen()` reports an id one higher than
+  PHP's, because elephc's ids always start after the default stream context's.
+- elephc programs do not ignore `SIGPIPE`, so children inherit its default action: a
+  child writing to a closed pipe dies of `SIGPIPE` (and `proc_close()` reports it), where
+  under the PHP CLI it inherits `SIG_IGN` and gets `EPIPE`. `popen()` behaves the same.
+- `get_resources('process')` does not list process resources yet.
+- The family is not available inside `eval()` yet, and process spawning is refused at
+  compile time on the iOS targets.
 
 ## Directory streams
 
@@ -395,20 +464,22 @@ wrapper exposes glob matches through the same directory-stream API.
 
 | Function | Signature | Description |
 |---|---|---|
-| `get_resource_type()` | `get_resource_type(resource $handle): string` | Return `"stream"` for every OPEN resource elephc produces, and `"Unknown"` once the handle has been closed. |
+| `get_resource_type()` | `get_resource_type(resource $handle): string` | Return `"stream"` for an open stream handle and `"Unknown"` after closing it. |
 | `get_resource_id()` | `get_resource_id(resource $handle): int` | Return the numeric id shown in `Resource id #N`. |
 | `stream_isatty()` | `stream_isatty(resource $stream): bool` | Report whether the stream is connected to an interactive terminal. |
 | `stream_is_local()` | `stream_is_local(resource\|string $stream): bool` | Return `true` for local streams. |
 | `stream_supports_lock()` | `stream_supports_lock(resource $stream): bool` | Return `true` when a stream supports `flock()`. |
 | `stream_get_meta_data()` | `stream_get_meta_data(resource $stream): array` | Return metadata keys `timed_out`, `blocked`, `eof`, `unread_bytes`, `stream_type`, `wrapper_type`, `mode`, `seekable`, and `uri`. |
+| `socket_get_status()` | `socket_get_status(resource $stream): array` | Alias of `stream_get_meta_data()` |
 
-Closing a handle changes its reported type but not its id. After `fclose()`,
+Closing a stream makes `is_resource($handle)` return `false` and
+`gettype($handle)` return `"resource (closed)"`. After `fclose()`,
 `pclose()` or `closedir()`, `get_resource_type($handle)` returns `"Unknown"` and
 `var_dump($handle)` prints `resource(N) of type (Unknown)` — matching PHP 8.5.6,
 which renames every closed resource that way regardless of what it was. The id
 `N` is unchanged, `get_resource_id()` still answers it, and `"$handle"` still
 renders `Resource id #N`, because php-src leaves `zend_resource.handle` alone on
-close. elephc still reports the single open type name `"stream"`; PHP's further
+close. Open stream handles share the type name `"stream"`; PHP's further
 names (`"stream-context"`, `"stream filter"`) are not distinguished yet.
 
 `stream_get_meta_data()` derives `eof`, `seekable`, `blocked`, and `mode` from

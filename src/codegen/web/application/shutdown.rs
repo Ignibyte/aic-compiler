@@ -16,6 +16,9 @@ pub(super) fn emit(emitter: &mut Emitter, module: &Module, data: &DataSection) {
     let entry = emitter.target.extern_symbol("elephc_web_application_shutdown_cleanup");
     emitter.label_global(&entry);
     abi::emit_frame_prologue(emitter, 64);
+    // A worker-mode application runs register_shutdown_function() callbacks once, when the worker
+    // ends, while every application owner is still alive.
+    abi::emit_shutdown_functions_call(emitter, false);
     let scope = Scope { arm: 0, x86: 16 };
     let value = abi::int_result_reg(emitter);
     scope.begin(emitter);
@@ -67,6 +70,9 @@ pub(super) fn emit(emitter: &mut Emitter, module: &Module, data: &DataSection) {
         scope.call(emitter, "__rt_mbstring_release_catalog", false);
     }
     scope.call(emitter, "__rt_stream_registry_cleanup", false);
+    scope.call(emitter, "__rt_strtok_release", false);
+    scope.call(emitter, "__rt_include_path_release", false);
+    scope.call(emitter, "__rt_error_clear_last", false);
     if crate::codegen::frame::module_binds_extern_callbacks(module) {
         // Native registrations remain callable until every PHP/resource destructor has finished.
         scope.call(emitter, crate::codegen::frame::EXTERN_CALLBACK_RELEASE_LABEL, false);

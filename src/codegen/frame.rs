@@ -16,6 +16,8 @@
 //!   of register-neutral instructions, so the unwinder, frame cleanup callbacks, generator
 //!   wrappers and native hosts that keep state in it across PHP calls get it back intact.
 //! - Web handlers preserve every host callee-saved register before request reset can run.
+//! - The CLI and `--web` process entries select PHP's startup `LC_CTYPE` (`C.UTF-8`, else
+//!   `C`) before any PHP code runs; library entries leave the host's locale alone.
 
 use std::collections::{HashMap, HashSet};
 
@@ -34,7 +36,7 @@ use crate::ir::{
     Terminator, ValueDef, ValueId,
 };
 use crate::ir_passes::{allocate_registers, Allocation};
-use crate::names::ir_global_symbol;
+use crate::names::{ir_global_symbol, ir_global_written_symbol};
 use crate::types::PhpType;
 
 use super::context::FunctionContext;
@@ -510,12 +512,16 @@ pub(super) fn emit_main_prologue(ctx: &mut FunctionContext<'_>) {
     // ordinary call and clobbers the C-ABI argument registers they arrive in. `main` itself
     // is never guarded — it is the root of every call chain and runs before the floor exists.
     stack_guard::emit_stack_limit_init_call(ctx.emitter);
+    crate::codegen_support::fd_tables::emit_mark_standard_streams_once_call(ctx.emitter);
+    // php_module_startup() selects C.UTF-8 for LC_CTYPE before any script runs.
+    crate::codegen_support::runtime::emit_startup_locale_call(ctx.emitter);
     if module_uses_gc_timing(ctx.module) {
         abi::emit_call_label(ctx.emitter, "__rt_gc_request_start");
     }
     emit_probe_init(ctx);
     register_main_instr(ctx);
     emit_instr_init(ctx);
+    emit_display_errors_configuration(ctx);
     emit_opcache_configuration(ctx);
     if ctx.heap_debug {
         ctx.emitter.comment("enable heap debug flag");
@@ -840,7 +846,9 @@ pub(super) fn emit_main_epilogue(ctx: &mut FunctionContext<'_>) {
     // Drain still-active output buffers before any teardown so user output
     // handlers (including eval-registered ones) run while locals, statics, and
     // the eval context are still alive. The exit-path flush in abi::emit_exit
-    // stays as the guard for exit()/die() and fatal terminations.
+    // stays as the guard for exit()/die() and fatal terminations. php-src calls the functions
+    // register_shutdown_function() queued first, so their output still reaches open buffers.
+    abi::emit_shutdown_functions_call(ctx.emitter, false);
     abi::emit_call_label(ctx.emitter, "__rt_ob_flush_all");
     if ctx.uses_pcntl_signal_handlers() {
         abi::emit_call_label(ctx.emitter, "__rt_pcntl_release_handlers");
@@ -875,6 +883,12 @@ pub(super) fn emit_main_epilogue(ctx: &mut FunctionContext<'_>) {
         abi::emit_call_label(ctx.emitter, "__rt_mbstring_release_catalog");
     }
     abi::emit_call_label(ctx.emitter, "__rt_stream_registry_cleanup");
+    // php-src frees the string `strtok()` holds at request shutdown.
+    abi::emit_call_label(ctx.emitter, "__rt_strtok_release");
+    // php-src restores the ini directives a script changed at request shutdown.
+    abi::emit_call_label(ctx.emitter, "__rt_include_path_release");
+    // php-src frees the last error at request shutdown (`php_free_request_globals`).
+    abi::emit_call_label(ctx.emitter, "__rt_error_clear_last");
     // The exact root brackets every PHP callback that shutdown can invoke:
     // output handlers above and object destructors from the cleanup paths. If
     // it exits earlier, those functions become disconnected graph roots and
@@ -1115,6 +1129,7 @@ pub(super) fn emit_web_handler_prologue(ctx: &mut FunctionContext<'_>) {
         let symbol = ctx.emitter.target.extern_symbol(super::block_emit::HOSTED_REQUEST_STARTUP);
         abi::emit_call_label(ctx.emitter, &symbol);
     }
+    emit_display_errors_configuration(ctx);
     emit_opcache_configuration(ctx);
     emit_opcache_restart_boundary(ctx);
     capture_concat_base(ctx);
@@ -1130,6 +1145,22 @@ pub(super) fn emit_web_handler_prologue(ctx: &mut FunctionContext<'_>) {
     register_main_instr(ctx);
     emit_registered_instr_enter(ctx);
     emit_exception_activation_push(ctx, WEB_HANDLER_SYMBOL);
+}
+
+/// Installs php's compiled `display_errors` mode for the diagnostic writer.
+///
+/// Runs before any startup diagnostic (the mbstring startup call can already warn): the
+/// mode decides whether that display copy renders through the output layer (the CLI
+/// default), goes to stderr, or is suppressed.
+fn emit_display_errors_configuration(ctx: &mut FunctionContext<'_>) {
+    let mode = crate::codegen_support::display_errors_mode();
+    let scratch = match ctx.emitter.target.arch {
+        Arch::AArch64 => "x9",
+        Arch::X86_64 => "r11",
+    };
+    ctx.emitter.comment("install the compiled display_errors mode");
+    abi::emit_load_int_immediate(ctx.emitter, scratch, mode as i64);
+    abi::emit_store_reg_to_symbol(ctx.emitter, scratch, "_rt_display_errors", 0);
 }
 
 /// Installs the compiled OPcache configuration before any of the program's code runs.
@@ -1233,10 +1264,19 @@ fn emit_opcache_restart_boundary(ctx: &mut FunctionContext<'_>) {
 pub(super) fn emit_web_handler_epilogue(ctx: &mut FunctionContext<'_>) {
     ctx.emitter.blank();
     ctx.emitter.comment("web handler epilogue + ret");
+    // Each request is a PHP request: php-src calls the functions it registered with
+    // register_shutdown_function() before its destructors, and `__rt_web_reset` rearms the queue.
+    // An application lifecycle ends its bootstrap here instead and runs them at worker shutdown.
+    if !ctx.module.web_application {
+        abi::emit_shutdown_functions_call(ctx.emitter, false);
+    }
     emit_main_local_epilogue_cleanup(ctx);
     emit_eval_context_epilogue_cleanup(ctx);
     // Per-request local teardown may run PHP destructors, so it belongs inside
     // the request's `{main}` frame just like process-exit teardown does.
+    if ctx.module.extern_decls.iter().any(|d| d.name == "elephc_pg_ini_boot") {
+        ctx.emitter.bl_c("elephc_pg_request_end");
+    }
     emit_instr_exit(ctx);
     // Under `--web` the handler returns to the bridge server loop instead of
     // exiting, so the exit-based main epilogue (where `--gc-stats` normally
@@ -1321,6 +1361,9 @@ pub(super) fn emit_web_entry_stub(
     // request. (A `--no-web-heap-guard` opt-out for benchmarking is a follow-up.)
     ctx.emitter.comment("enable web heap-guard flag");
     abi::emit_enable_web_heap_guard_flag(ctx.emitter);
+    crate::codegen_support::fd_tables::emit_mark_standard_streams_once_call(ctx.emitter);
+    // Once in the master, like php_module_startup(): every forked worker inherits it.
+    crate::codegen_support::runtime::emit_startup_locale_call(ctx.emitter);
     // `--heap-debug` turns on its validation the same way: once, here in the master, so every
     // forked worker inherits it. `emit_main_prologue` does this for a CLI program, but a `--web`
     // build never runs that prologue, so the flag stayed 0 and `--heap-debug` did nothing.
@@ -2970,6 +3013,9 @@ fn store_argc_global_if_needed(ctx: &mut FunctionContext<'_>) {
     abi::emit_load_symbol_to_reg(ctx.emitter, result_reg, "_global_argc", 0);
     emit_box_current_value_as_mixed(ctx.emitter, &PhpType::Int);
     abi::emit_store_result_to_symbol(ctx.emitter, &symbol, &PhpType::Mixed, false);
+    let marker = ir_global_written_symbol("argc");
+    ctx.data.add_comm(marker.clone(), 8);
+    abi::emit_store_imm_to_symbol(ctx.emitter, &marker, 0, 1);
 }
 
 /// Initializes program-global `$argv` storage for eval or static `global $argv`.
@@ -2984,6 +3030,9 @@ fn store_argv_global_if_needed(ctx: &mut FunctionContext<'_>) {
     abi::emit_call_label(ctx.emitter, "__rt_build_argv");
     crate::codegen_support::emit_box_current_owned_value_as_mixed(ctx.emitter, &array_ty);
     abi::emit_store_result_to_symbol(ctx.emitter, &symbol, &PhpType::Mixed, false);
+    let marker = ir_global_written_symbol("argv");
+    ctx.data.add_comm(marker.clone(), 8);
+    abi::emit_store_imm_to_symbol(ctx.emitter, &marker, 0, 1);
 }
 
 /// Returns true when a process superglobal needs program-global storage.

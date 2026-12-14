@@ -46,6 +46,11 @@ pub(crate) fn build_method_sig(
                     *is_ref,
                 )?,
                 None if *is_ref => PhpType::Mixed,
+                // Constructor calls are checked after method bodies, so an untyped
+                // constructor parameter cannot rely on call-site specialization while the
+                // body runs. PHP's untyped parameter is `mixed`; `$f->new(...)` in ext/ffi's
+                // `addr_in_lval.phpt` depends on that runtime dispatch.
+                None if method_key == "__construct" => PhpType::Mixed,
                 None => default
                     .as_ref()
                     .map(super::super::infer_expr_type_syntactic)
@@ -127,6 +132,18 @@ pub(crate) fn build_method_sig(
                 *ty = PhpType::Array(Box::new(elem_ty));
             }
         }
+    }
+    if checker.internal_class_decls.contains(declaring_type)
+        || checker
+            .classes
+            .get(declaring_type)
+            .is_some_and(|info| info.is_internal)
+    {
+        crate::fileinfo_prelude::abi::widen_method_params(
+            declaring_type,
+            &method.name,
+            &mut sig.params,
+        );
     }
     Ok(sig)
 }

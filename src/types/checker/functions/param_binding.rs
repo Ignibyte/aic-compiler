@@ -159,8 +159,75 @@ impl Checker {
             return Ok(());
         }
 
-        if Self::types_compatible(expected, actual) || self.type_accepts(expected, actual) {
+        // Exact scalar-to-scalar matches are the overwhelming common case and need none of
+        // the union/callable/numeric probes. Keep the classification for the shapes that
+        // can bind through a rewrite or a run-time guard.
+        let needs_classification = self.strict_types
+            || matches!(expected, PhpType::Union(_) | PhpType::Callable)
+            || matches!(
+                actual,
+                PhpType::Union(_) | PhpType::Callable | PhpType::Mixed | PhpType::TaggedScalar
+            );
+        if !needs_classification
+            && (Self::types_compatible(expected, actual) || self.type_accepts(expected, actual))
+        {
             return Ok(());
+        }
+        // A union can accept the value at runtime only through the rewrite below; an
+        // early `type_accepts` return would leave the raw scalar in `Mixed` storage.
+        let classified = classify_param_binding(expected, actual, arg);
+        let requires_binding = matches!(
+            classified,
+            ParamBinding::Cast(_)
+                | ParamBinding::Const(_)
+                | ParamBinding::Callable(_)
+                | ParamBinding::Deprecated(_)
+                | ParamBinding::TypeError(_)
+                | ParamBinding::NeedsRuntimeCheck(_)
+        );
+        if !requires_binding
+            && (Self::types_compatible(expected, actual) || self.type_accepts(expected, actual))
+        {
+            return Ok(());
+        }
+        // The compound-guard classifier reports `NeedsRuntimeCheck` for a union that still
+        // satisfies the declared type (`int|float` into `int`). The checker accepts that
+        // binding, and the ABI materializes the integer payload; only a union the checker does
+        // NOT already accept needs the explicit-cast diagnostic.
+        if matches!(&classified, ParamBinding::NeedsRuntimeCheck(_))
+            && (Self::types_compatible(expected, actual) || self.type_accepts(expected, actual))
+        {
+            return Ok(());
+        }
+        // PHP checks an object parameter at run time. A variable holding a union that names
+        // the declared class (plus scalar/array alternatives) is accepted here; EIR lowering
+        // emits the instance guard and extracts the payload on the accepted branch. Only
+        // re-runnable argument shapes are relaxed because that guard re-reads the variable.
+        if let PhpType::Object(class_name) = expected {
+            if let PhpType::Union(members) = actual {
+                let expected_object = PhpType::Object(class_name.clone());
+                let mentions_class = members
+                    .iter()
+                    .any(|member| Self::types_compatible(&expected_object, member));
+                let single_object = members
+                    .iter()
+                    .filter(|member| matches!(member, PhpType::Object(_)))
+                    .count()
+                    <= 1;
+                let rerunnable = matches!(
+                    arg.kind,
+                    crate::parser::ast::ExprKind::Variable(_)
+                        | crate::parser::ast::ExprKind::This
+                        | crate::parser::ast::ExprKind::BoolLiteral(_)
+                        | crate::parser::ast::ExprKind::Null
+                        | crate::parser::ast::ExprKind::IntLiteral(_)
+                        | crate::parser::ast::ExprKind::FloatLiteral(_)
+                        | crate::parser::ast::ExprKind::StringLiteral(_)
+                );
+                if mentions_class && single_object && rerunnable {
+                    return Ok(());
+                }
+            }
         }
         if by_ref && matches!(expected, PhpType::Object(_))
             && actual.codegen_repr() == PhpType::Mixed
@@ -210,7 +277,7 @@ impl Checker {
             }
             return self.require_compatible_arg_type(expected, actual, arg.span, context);
         }
-        match classify_param_binding(expected, actual, arg) {
+        match classified {
             ParamBinding::Identity | ParamBinding::Cast(_) | ParamBinding::Const(_) => Ok(()),
             ParamBinding::Callable(target) => {
                 let sig = self
@@ -301,9 +368,21 @@ impl Checker {
         }
     }
 
+    /// Returns whether by-value parameter `index` declares PHP's `array` contract, alone or
+    /// in a union with classes and `null`: an unpacked element bound to it is checked at run
+    /// time from its value.
+    pub(crate) fn by_value_array_boundary_param(sig: &crate::types::FunctionSig, index: usize) -> bool {
+        sig.declared_params.get(index).copied().unwrap_or(false)
+            && !sig.ref_params.get(index).copied().unwrap_or(false)
+            && sig.params.get(index).is_some_and(|(_, ty)| {
+                crate::types::object_boundary::declared_param_boundary(ty)
+                    .is_some_and(|boundary| boundary.array)
+            })
+    }
+
     /// Records a spread whose elements bind to a declared scalar parameter at or after
-    /// `param_idx`: they are checked at run time from their values, so the call stays
-    /// observable.
+    /// `param_idx`, or to an `array` contract there: they are checked at run time from their
+    /// values, so the call stays observable.
     pub(crate) fn record_spread_scalar_guard_arg_site(
         &mut self,
         sig: &crate::types::FunctionSig,
@@ -313,6 +392,7 @@ impl Checker {
     ) {
         if (param_idx..regular_param_count).any(|index| {
             crate::types::param_binding::runtime_scalar_guard_param(sig, index).is_some()
+                || Self::by_value_array_boundary_param(sig, index)
         }) {
             self.record_scalar_guard_arg_site(span);
         }
@@ -343,8 +423,35 @@ impl Checker {
         // argument so the AST optimizer neither drops the call as pure nor prunes a
         // `catch (TypeError)` around it. Nullable and by-reference parameters are filtered
         // by lowering; recording them too only keeps a call observable.
-        if matches!(expected, PhpType::Int | PhpType::Float | PhpType::Str | PhpType::Bool)
-            && crate::types::param_binding::runtime_scalar_guard_needed(expected, actual, self.strict_types)
+        let scalar_guard_declaration = matches!(
+            expected,
+            PhpType::Int | PhpType::Float | PhpType::Str | PhpType::Bool
+        ) || matches!(expected, PhpType::Union(members)
+            if !members.is_empty()
+                && members.iter().all(|member| matches!(
+                    member,
+                    PhpType::Int
+                        | PhpType::Float
+                        | PhpType::Str
+                        | PhpType::Bool
+                        | PhpType::False
+                        | PhpType::Void
+                )));
+        if scalar_guard_declaration
+            && crate::types::param_binding::runtime_scalar_guard_needed(
+                expected,
+                actual,
+                self.strict_types,
+            )
+        {
+            self.record_scalar_guard_arg_site(span);
+        }
+        // A `mixed` argument bound to PHP's `array` contract is checked at run time as well
+        // (`ParamBinding::ObjectGuard`). The optimizer has no entry check for an `array`
+        // parameter, which a statically typed array always satisfies, so the argument is
+        // recorded like a guarded scalar.
+        if crate::types::object_boundary::runtime_param_boundary(expected, actual)
+            .is_some_and(|boundary| boundary.array)
         {
             self.record_scalar_guard_arg_site(span);
         }

@@ -4646,3 +4646,4 @@ echo "\n";
     assert_eq!(output.stdout, "q2p1r3,q2p1r3,q2p1r3,\n");
     assert!(output.stderr.contains("HEAP DEBUG: leak summary: clean"), "{}", output.stderr);
 }
+

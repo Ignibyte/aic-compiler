@@ -20,7 +20,7 @@ use crate::types::PhpType;
 
 pub use crate::builtins::requirements::{
     file_get_contents_requirements, file_put_contents_requirements, fopen_requirements,
-    stream_filter_requirements, unlink_requirements, BuiltinRequirement,
+    fsockopen_requirements, stream_filter_requirements, unlink_requirements, BuiltinRequirement,
     BuiltinRequirementInput, BuiltinRequirements, RequirementsFn,
 };
 
@@ -169,8 +169,21 @@ pub enum BuiltinArgumentLowering {
     JsonSource,
     /// Preserve getenv's nullable name until runtime selects lookup or enumeration.
     Getenv,
+    /// Keep a nullable operand whose null changes the call's meaning boxed until the backend
+    /// tests it at run time (`strtok()`'s `$token`, `version_compare()`'s `$operator`).
+    ///
+    /// Shared planning would convert a `?string` argument to a string, turning a null that
+    /// is only known at run time into `""`. The operand's nullable type comes from the
+    /// runtime target's `refine_first_class_callable_sig`, so direct calls and generated
+    /// callable wrappers agree.
+    PreserveNullable,
     /// Keep source-sensitive omitted PCNTL defaults absent after named/spread planning.
     PcntlPreserveOmitted,
+    /// Keep omitted trailing defaults absent after named/spread planning, for a builtin whose
+    /// PHP behaviour depends on whether an optional argument was passed at all (the CSV
+    /// builtins raise the `$escape` deprecation only when `$escape` is omitted). A run-time
+    /// spread, whose omitted arguments are unknown, binds as `Standard` instead.
+    PreserveOmitted,
     /// Lower a statically known callback descriptor before its subject.
     PregReplaceCallback,
     /// Keep positional regex operands in raw source order.
@@ -179,6 +192,8 @@ pub enum BuiltinArgumentLowering {
     UserValueSort,
     /// Promote a packed by-reference array before reverse key sorting preserves its keys.
     ReverseKeySort,
+    /// Promote a packed list before a sort or walk that observes its implicit integer keys.
+    PreservePackedKeys,
     /// Promote the by-reference OpenSSL tag target before ordinary argument planning.
     OpensslEncrypt,
     /// Promote a typed `array_splice()` receiver whose `$replacement` changes the element type.
@@ -323,11 +338,24 @@ pub trait BuiltinLoweringContext {
     /// Returns the PHP type metadata attached to an existing SSA operand.
     fn value_php_type(&self, value: ValueId) -> PhpType;
 
+    /// Returns a compile-time integer operand, when the callee's lowering can use it.
+    fn constant_i64(&self, _value: ValueId) -> Option<i64> {
+        None
+    }
+
     /// Reports whether the compiled program declares the named internal class.
     ///
     /// Builtin hooks use this before selecting a prelude helper that only exists when
     /// the owning extension was detected.
     fn has_class(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Reports whether the compiled program declares the named userland function.
+    ///
+    /// Builtin hooks use this before selecting a prelude helper that only exists when the
+    /// owning extension was detected and its declarations survived reachability.
+    fn has_function(&self, _name: &str) -> bool {
         false
     }
 
@@ -376,6 +404,19 @@ pub trait BuiltinLoweringContext {
         &mut self,
         name: &str,
         operands: Vec<ValueId>,
+        php_type: PhpType,
+        span: Option<Span>,
+    ) -> LoweredBuiltinValue;
+
+    /// Emits [`Self::emit_user_call`] for a lowering that created and owns `owned` (a subset
+    /// of `operands`, such as `Mixed` boxes): they are parked in the unwind chain for the
+    /// call, so a caught helper exception releases each exactly once, and released after
+    /// the call returns. Operands not listed stay borrowed from the caller.
+    fn emit_user_call_owning(
+        &mut self,
+        name: &str,
+        operands: Vec<ValueId>,
+        owned: &[ValueId],
         php_type: PhpType,
         span: Option<Span>,
     ) -> LoweredBuiltinValue;

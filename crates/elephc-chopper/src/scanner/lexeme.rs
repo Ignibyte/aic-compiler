@@ -58,7 +58,7 @@ pub(crate) enum Trivia {
 
 /// Finds the first whitespace or comment run using the selected source rules.
 #[inline]
-fn trivia<const PHP: bool>(source: &[u8], runtime: bool) -> Option<(Trivia, usize)> {
+fn trivia<const PHP: bool>(source: &[u8], runtime: bool, close_tags: bool) -> Option<(Trivia, usize)> {
     if runtime {
         let mut len = 0;
         while let Some(ch) = leading_char(&source[len..]).filter(|ch| ch.is_whitespace()) {
@@ -83,7 +83,11 @@ fn trivia<const PHP: bool>(source: &[u8], runtime: bool) -> Option<(Trivia, usiz
         [b'/', b'/', ..] | [b'#', ..] if !source.starts_with(b"#[") => {
             let mut len = 0;
             while let Some(&byte) = source.get(len) {
-                if byte == b'\n' || PHP && ((!runtime && byte == b'\r') || source[len..].starts_with(b"?>")) {
+                // `?>` ends a line comment wherever close tags are code (`// note ?> HTML`).
+                if byte == b'\n'
+                    || PHP && !runtime && byte == b'\r'
+                    || (PHP || close_tags) && source[len..].starts_with(b"?>")
+                {
                     break;
                 }
                 len += 1;
@@ -106,44 +110,24 @@ fn leading_char(source: &[u8]) -> Option<char> {
 
 /// Returns the next trivia span using Zend line endings and closing-tag boundaries.
 pub(crate) fn php_trivia(source: &[u8]) -> Option<(Trivia, usize)> {
-    trivia::<true>(source, false)
+    trivia::<true>(source, false, true)
 }
 
 /// Returns runtime trivia with LF line counting and support for Unicode whitespace.
 pub(crate) fn runtime_trivia(source: &[u8]) -> Option<(Trivia, usize)> {
-    trivia::<true>(source, true)
+    trivia::<true>(source, true, true)
 }
 
-/// Returns the leading trivia length in PHP source: a line comment also ends at `\r` or before
-/// `?>`, which the scanner then reads as a close tag (fork, #152).
+/// Returns the leading trivia length with the compiler's source rules; `close_tags` says
+/// whether `?>` is a close tag here, ending a line comment.
 #[inline]
-pub fn compiler_php_trivia_len(source: &[u8]) -> usize {
+pub fn compiler_trivia_len(source: &[u8], close_tags: bool) -> usize {
     let mut len = 0;
     while let Some(&byte) = source.get(len) {
         if byte.is_ascii_whitespace() {
             len += 1;
         } else if matches!(byte, b'/' | b'#') {
-            let Some((_, step)) = trivia::<true>(&source[len..], false) else {
-                break;
-            };
-            len += step;
-        } else {
-            break;
-        }
-    }
-    len
-}
-
-/// Returns the leading trivia length with the compiler's source rules: a line comment runs to
-/// `\n` and keeps `?>` as text (`.lfc` source).
-#[inline]
-pub fn compiler_trivia_len(source: &[u8]) -> usize {
-    let mut len = 0;
-    while let Some(&byte) = source.get(len) {
-        if byte.is_ascii_whitespace() {
-            len += 1;
-        } else if matches!(byte, b'/' | b'#') {
-            let Some((_, step)) = trivia::<false>(&source[len..], false) else {
+            let Some((_, step)) = trivia::<false>(&source[len..], false, close_tags) else {
                 break;
             };
             len += step;

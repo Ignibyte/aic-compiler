@@ -207,7 +207,7 @@ pub(super) fn walk_expr<P: Pass>(expr: Expr, pass: &mut P) -> Expr {
             args: args.into_iter().map(|a| walk_expr(a, pass)).collect(),
         },
         ExprKind::NewObject { class_name, args } => ExprKind::NewObject {
-            class_name: pass.transform_class_reference(class_name, span),
+            class_name: pass.transform_constructed_class(class_name, span),
             args: args.into_iter().map(|a| walk_expr(a, pass)).collect(),
         },
         ExprKind::NewGeneric { class_type, args } => {
@@ -370,7 +370,7 @@ fn walk_instanceof_target<P: Pass>(
     span: Span,
 ) -> InstanceOfTarget {
     match target {
-        InstanceOfTarget::Name(name) => InstanceOfTarget::Name(name),
+        InstanceOfTarget::Name(name) => InstanceOfTarget::Name(pass.transform_instanceof_reference(name)),
         // A target that is no longer generic is an ordinary named target, and collapsing it
         // here keeps `InstanceOfTarget::Generic` out of every pass after instantiation.
         InstanceOfTarget::Generic(class_type) => {

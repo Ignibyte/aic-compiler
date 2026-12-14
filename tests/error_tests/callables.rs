@@ -21,10 +21,6 @@ fn test_error_first_class_builtin_non_literal_arguments() {
         "array_reverse() preserve_keys argument must be a literal bool in AOT mode",
     );
     expect_error(
-        "<?php $n = $argc > 5 ? 'A' : 'B'; $f = constant(...); $f($n);",
-        "constant() first argument must be a string literal in AOT mode",
-    );
-    expect_error(
         "<?php $m = $argc > 5 ? 1 : 0; $f = str_word_count(...); $f('a b', $m);",
         "str_word_count() format argument must be an integer literal in AOT mode",
     );
@@ -595,29 +591,6 @@ fn test_error_arrow_return_type_rejects_mismatch() {
     expect_error(
         "<?php $f = fn(): int => \"nope\";",
         "Closure return type expects int, got string",
-    );
-}
-
-/// Verifies that error closure return type requires return value.
-#[test]
-fn test_error_closure_return_type_requires_return_value() {
-    // Verifies a closure with an explicit return type and an empty body (no return)
-    // produces a diagnostic about every path needing to return a value.
-    expect_error(
-        "<?php $f = function(): int { };",
-        "Closure must return a value on every path",
-    );
-}
-
-/// Verifies that error closure return type rejects partial fallthrough.
-#[test]
-fn test_error_closure_return_type_rejects_partial_fallthrough() {
-    // Verifies a closure with an explicit return type where only some branches
-    // return a value (missing return in else branch) produces a diagnostic
-    // about every path needing to return a value.
-    expect_error(
-        "<?php $f = function(bool $ok): int { if ($ok) { return 1; } };",
-        "Closure must return a value on every path",
     );
 }
 

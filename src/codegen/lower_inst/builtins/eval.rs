@@ -147,6 +147,9 @@ struct EvalNativeFunctionRegistration {
     signature: FunctionSig,
     bridge_supported: bool,
     is_internal: bool,
+    /// The target is a compiled runtime builtin reached through its callable wrapper, not a
+    /// function of this module.
+    runtime_builtin: bool,
 }
 
 /// A module-local method signature that can be registered with the eval context.
@@ -270,6 +273,7 @@ mod default_errors;
 mod default_source;
 mod user_constants;
 mod function_registration;
+mod runtime_bridge;
 mod method_registration;
 mod constructor_registration;
 mod property_attribute_registration;
@@ -325,6 +329,7 @@ use default_errors::*;
 use user_constants::*;
 #[allow(unused_imports)]
 use function_registration::*;
+use runtime_bridge::*;
 #[allow(unused_imports)]
 use method_registration::*;
 #[allow(unused_imports)]
@@ -358,6 +363,7 @@ pub(super) use dynamic_calls::{
     lower_eval_native_frame_static_property_get, lower_eval_native_frame_static_property_set,
     lower_eval_object_new, lower_eval_object_new_dynamic_fallback, lower_eval_static_method_call,
 };
+pub(in crate::codegen::lower_inst) use constructorless::lower_pgsql_runtime_fetch;
 mod constructorless;
 pub(super) use constructorless::lower_eval_constructorless_fallback;
 mod reflection_class;

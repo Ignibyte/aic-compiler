@@ -29,9 +29,14 @@ pub(super) fn scan_tokens_in_source(
         mode.requires_open_tag(),
         mode == SourceMode::Lfc,
         crate::syntax::parser::validation_only(),
-        Projection { cursor: Cursor::new_in_source(source, source_id), tokens: Vec::new(), error: None },
+        Projection {
+            cursor: Cursor::new_in_source(source, source_id),
+            tokens: Vec::new(),
+            error: None,
+            pending_close_tag: false,
+        },
     );
-    let Projection { mut cursor, mut tokens, error } = projection;
+    let Projection { mut cursor, mut tokens, error, .. } = projection;
     if let Some(error) = error {
         return Err(error);
     }
@@ -46,6 +51,9 @@ struct Projection<'a> {
     cursor: Cursor<'a>,
     tokens: Vec<SpannedToken>,
     error: Option<CompileError>,
+    /// A close tag was scanned; the inline HTML that follows (empty at EOF) carries the
+    /// marker token, so `?>` produces ONE `InlineHtml` rather than an empty token plus the text.
+    pending_close_tag: bool,
 }
 
 impl CompilerOutput for Projection<'_> {
@@ -65,20 +73,19 @@ impl CompilerOutput for Projection<'_> {
 impl Projection<'_> {
     /// Converts a bounded lexeme or decodes a string body opened by the byte scanner.
     fn project(&mut self, lexeme: CompilerLexeme, len: usize) -> Result<(), CompileError> {
-        if matches!(lexeme, CompilerLexeme::CloseTag) {
-            super::inline_html::scan_close_tag(&mut self.cursor, &mut self.tokens);
-            return Ok(());
-        }
         let span = self.cursor.span();
         let text = &self.cursor.remaining()[..len];
         self.cursor.skip_bytes(len);
         let token = match lexeme {
             CompilerLexeme::OpenTag => {
+                if std::mem::take(&mut self.pending_close_tag) {
+                    // A close tag directly followed by a re-entry tag still terminates the
+                    // statement: `echo 1 ?><?php` needs the empty marker.
+                    self.tokens.push(spanned(Token::InlineHtml(String::new()), span));
+                }
                 self.tokens.push(spanned(Token::OpenTag, span));
                 return Ok(());
             }
-            // Handled before the lexeme's bytes are consumed, above.
-            CompilerLexeme::CloseTag => unreachable!("close tags are projected before the cursor moves"),
             CompilerLexeme::MissingOpenTag => {
                 return Err(CompileError::new(span, "Expected '<?php' at start of file"));
             }
@@ -88,6 +95,14 @@ impl Projection<'_> {
                     "PHP opening and closing tags are not valid in .lfc source files",
                 ));
             }
+            CompilerLexeme::CloseTag => {
+                // The close tag is PHP's implicit statement terminator (`echo 1 ?>` needs no
+                // semicolon). The inline HTML that follows carries the marker token, so the
+                // parser sees one `InlineHtml` statement per close-tag stretch.
+                self.pending_close_tag = true;
+                return Ok(());
+            }
+            CompilerLexeme::Echo => Token::Echo,
             CompilerLexeme::DoubleQuoted => {
                 self.tokens.extend(literals::decode_double_quoted_body(&mut self.cursor, span)?);
                 return Ok(());
@@ -95,6 +110,16 @@ impl Projection<'_> {
             CompilerLexeme::Heredoc => {
                 self.tokens.extend(literals::scan_heredoc(&mut self.cursor)?);
                 return Ok(());
+            }
+            CompilerLexeme::InlineHtml => {
+                self.pending_close_tag = false;
+                // Through the literal encoding, as a string body is: a private-use character
+                // in the HTML is escaped, never read back as one of the byte markers.
+                let mut html = String::with_capacity(text.len());
+                for ch in text.chars() {
+                    elephc_builtin_contract::string_literal::push_literal_char(ch, &mut html);
+                }
+                Token::InlineHtml(html)
             }
             CompilerLexeme::Attribute => Token::AttrOpen,
             CompilerLexeme::Variable => literals::variable_token(&text[1..], &self.cursor)?,

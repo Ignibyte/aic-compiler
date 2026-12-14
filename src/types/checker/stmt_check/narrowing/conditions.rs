@@ -6,11 +6,40 @@
 //!
 //! Key details:
 //! - Ambiguous outcomes join both execution paths; unknown effects invalidate earlier facts.
+//! - A later operand that may run user code still keeps the facts about locals it cannot reach:
+//!   an unaliased local it neither assigns nor passes by reference (`GuardSurvival`).
 
 use super::{guard_receiver_and_target, Checker, CompileError, Expr, ExprKind, GuardNarrowing, GuardTarget};
 use crate::parser::ast::BinOp;
 use crate::types::{PhpType, TypeEnv};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Which earlier guard facts still hold after a later boolean operand has been evaluated.
+enum GuardSurvival {
+    /// The operand cannot write a guarded place or run user code.
+    All,
+    /// The operand may run user code but rebinds only these locals directly. User code reaches
+    /// a local solely through an alias, so facts about the other unaliased locals hold, while
+    /// facts about property places do not.
+    UnwrittenLocals(HashSet<String>),
+    /// The operand's effects are unknown.
+    Nothing,
+}
+
+impl GuardSurvival {
+    /// Returns whether the fact recorded under narrowing key `key` holds after the operand.
+    fn keeps(&self, checker: &Checker, key: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::UnwrittenLocals(written) => {
+                !Checker::narrowed_place_key_is_property(key)
+                    && !written.contains(key)
+                    && checker.local_binding_is_unaliased(key)
+            }
+            Self::Nothing => false,
+        }
+    }
+}
 
 /// Flattens one associative boolean chain without recursing through its left prefix.
 fn chain_operands<'a>(condition: &'a Expr, op: &BinOp) -> Vec<&'a Expr> {
@@ -62,6 +91,7 @@ impl Checker {
     pub(in crate::types::checker) fn local_binding_is_unaliased(&self, name: &str) -> bool {
         !(self.eval_barrier_active || self.ref_aliased_locals.contains(name)
             || self.by_ref_captured_locals.contains(name)
+            || self.reference_element_locals.contains(name)
             || self.boxed_ref_aliased_locals.contains(name)
             || self.active_ref_params.contains(name)
             || self.active_external_ref_bindings.contains(name)
@@ -91,7 +121,8 @@ impl Checker {
         let operands = chain_operands(condition, op);
         let mut guards = self.guard_narrowings(operands[0], env)?;
         for right in &operands[1..] {
-            guards = self.compose_boolean_guards(guards, right, op, env, None)?;
+            let survival = self.operand_guard_survival(right, env);
+            guards = self.compose_boolean_guards(guards, right, op, env, None, &survival)?;
         }
         Ok(guards)
     }
@@ -123,7 +154,7 @@ impl Checker {
                 let operands = chain_operands(condition, op);
                 let mut guards = self.infer_boolean_guard_summary(operands[0], env, with_effects)?;
                 for right in &operands[1..] {
-                    let preserves_left = self.condition_preserves_guards(right, env);
+                    let survival = self.operand_guard_survival(right, env);
                     let mut flow = self.snapshot_conditional_flow(env);
                     let mut right_env = env.clone();
                     let right_guards = self.with_conditional_flow_arm(&mut flow,
@@ -138,9 +169,11 @@ impl Checker {
                         self.restore_conditional_bindings(&flow);
                     }
                     // Effects may invalidate the views used to check the operand's inputs.
-                    // Such operands need a fresh summary from the unrefined entry environment.
-                    let known_right = preserves_left.then_some(right_guards);
-                    guards = self.compose_boolean_guards(guards, right, op, env, known_right)?;
+                    // Such operands need a fresh summary from an environment that keeps only
+                    // the views their effects cannot reach.
+                    let known_right = guards.iter().all(|guard| survival.keeps(self, &guard.var))
+                        .then_some(right_guards);
+                    guards = self.compose_boolean_guards(guards, right, op, env, known_right, &survival)?;
                 }
                 return Ok(guards);
             }
@@ -156,15 +189,14 @@ impl Checker {
     /// Joins one new operand with an already-composed boolean prefix using indexed key lookups.
     fn compose_boolean_guards(
         &mut self, left_guards: Vec<GuardNarrowing>, right: &Expr, op: &BinOp,
-        env: &TypeEnv, known_right: Option<Vec<GuardNarrowing>>,
+        env: &TypeEnv, known_right: Option<Vec<GuardNarrowing>>, survival: &GuardSurvival,
     ) -> Result<Vec<GuardNarrowing>, CompileError> {
-        let preserves_left = self.condition_preserves_guards(right, env);
         let right_guards = if let Some(guards) = known_right {
             guards
         } else {
             let mut right_env = env.clone();
-            if preserves_left {
-                for guard in &left_guards {
+            for guard in &left_guards {
+                if survival.keeps(self, &guard.var) {
                     right_env.insert(guard.var.clone(), if *op == BinOp::And {
                         guard.then_ty.clone()
                     } else {
@@ -174,7 +206,6 @@ impl Checker {
             }
             self.guard_narrowings(right, &right_env)?
         };
-        let right_operand = right;
         let left: HashMap<_, _> = left_guards.into_iter().map(|guard| (guard.var.clone(), guard)).collect();
         let right: HashMap<_, _> = right_guards.into_iter().map(|guard| (guard.var.clone(), guard)).collect();
         let mut keys: Vec<_> = left.keys().chain(right.keys()).cloned().collect();
@@ -182,7 +213,6 @@ impl Checker {
         keys.dedup();
         let mut guards = Vec::with_capacity(keys.len());
         for var in keys {
-            let keeps_left = preserves_left || self.right_operand_keeps_local_guard(right_operand, &var);
             let left = left.get(&var);
             let right = right.get(&var);
             let original = env.get(&var).cloned().unwrap_or_else(|| {
@@ -191,7 +221,7 @@ impl Checker {
             });
             let left_true = left.map_or(&original, |guard| &guard.then_ty);
             let left_false = left.map_or(&original, |guard| &guard.else_ty);
-            let evaluated_left = if !keeps_left { &original }
+            let evaluated_left = if !survival.keeps(self, &var) { &original }
                 else if *op == BinOp::And { left_true } else { left_false };
             let right_true = right.map_or(evaluated_left, |guard| &guard.then_ty);
             let right_false = right.map_or(evaluated_left, |guard| &guard.else_ty);
@@ -230,48 +260,15 @@ impl Checker {
         }
     }
 
-    /// Returns whether a guard on the plain local `var` still holds once `right` has run: the
-    /// local is not reachable by a reference, global or by-ref capture, and `right` writes no
-    /// such name. A method call or comparison in `right` (`$x instanceof C && $x->size() > 2`)
-    /// cannot rebind the caller's local, so the left guard's type is still the local's own.
-    fn right_operand_keeps_local_guard(&self, right: &Expr, var: &str) -> bool {
-        !Self::narrowed_place_key_is_property(var)
-            && self.local_binding_is_unaliased(var)
-            && expr_cannot_rebind_local(right, var, &|callee, index| match callee {
-                RebindCallee::Function(name) => self.function_param_is_by_value(name, index),
-                RebindCallee::Method(method) => self.method_param_is_by_value(method, index),
-            })
-    }
-
-    /// Returns whether every instance method named `method` that a class or interface
-    /// declares takes the argument at `index` by value. PHP binds a caller's local by
-    /// reference only through a declared `&` parameter, so when no same-named method declares
-    /// one there, the call cannot rebind the local whatever its receiver. A name no class
-    /// declares (a magic `__call` target) answers no.
-    fn method_param_is_by_value(&self, method: &str, index: usize) -> bool {
-        let key = crate::names::php_symbol_key(method);
-        let mut signatures = self
-            .classes
-            .values()
-            .filter_map(|class| class.methods.get(&key))
-            .chain(self.interfaces.values().filter_map(|interface| interface.methods.get(&key)))
-            .peekable();
-        signatures.peek().is_some()
-            && signatures.all(|signature| signature.ref_params.get(index).is_some_and(|by_ref| !by_ref))
-    }
-
-    /// Returns whether the declared parameter at `index` of the user function or builtin
-    /// `name` takes its argument by value. An unknown callee, a by-reference parameter and a
-    /// position past the declared ones (a variadic tail) all answer no.
-    fn function_param_is_by_value(&self, name: &str, index: usize) -> bool {
-        let ref_params = match self.functions.get(name) {
-            Some(signature) => &signature.ref_params,
-            None => match crate::builtins::registry::lookup(name) {
-                Some(def) => &def.ref_params,
-                None => return false,
-            },
-        };
-        ref_params.get(index).is_some_and(|by_ref| !by_ref)
+    /// Classifies what a later operand leaves of the guard facts established before it.
+    fn operand_guard_survival(&mut self, right: &Expr, env: &TypeEnv) -> GuardSurvival {
+        if self.condition_preserves_guards(right, env) {
+            return GuardSurvival::All;
+        }
+        match self.boolean_operand_local_writes(right) {
+            Some(written) => GuardSurvival::UnwrittenLocals(written),
+            None => GuardSurvival::Nothing,
+        }
     }
 
     /// Proves a later operand cannot overwrite an earlier guard's binding or run user code.
@@ -311,54 +308,5 @@ impl Checker {
             }
             _ => false,
         }
-    }
-}
-
-/// The callee of a call whose arguments may pass a guarded local by reference.
-#[derive(Clone, Copy)]
-enum RebindCallee<'a> {
-    /// A function, by its written name.
-    Function(&'a str),
-    /// An instance method, by its name alone.
-    Method(&'a str),
-}
-
-/// Returns whether evaluating `expr` cannot rebind the unaliased local `var`: it is built only
-/// from literals, reads, comparisons and arithmetic, property reads, and calls that are not
-/// `extract()` and hand `var` itself only to a parameter `by_value(callee, position)` proves
-/// takes it by value (a by-reference parameter could rebind it).
-/// Anything else, an assignment or an increment included, counts as a possible write.
-fn expr_cannot_rebind_local(expr: &Expr, var: &str, by_value: &dyn Fn(RebindCallee<'_>, usize) -> bool) -> bool {
-    let arguments_keep = |callee: Option<RebindCallee<'_>>, args: &[Expr]| {
-        args.iter().enumerate().all(|(index, arg)| match &arg.kind {
-            ExprKind::Variable(name) if name == var => {
-                callee.is_some_and(|callee| by_value(callee, index))
-            }
-            _ => expr_cannot_rebind_local(arg, var, by_value),
-        })
-    };
-    match &expr.kind {
-        ExprKind::Variable(_) | ExprKind::This | ExprKind::Null | ExprKind::BoolLiteral(_)
-        | ExprKind::IntLiteral(_) | ExprKind::FloatLiteral(_) | ExprKind::StringLiteral(_)
-        | ExprKind::ConstRef(_) | ExprKind::ClassConstant { .. } => true,
-        ExprKind::BinaryOp { left, right, .. } => {
-            expr_cannot_rebind_local(left, var, by_value) && expr_cannot_rebind_local(right, var, by_value)
-        }
-        ExprKind::Not(inner) | ExprKind::Negate(inner) | ExprKind::ErrorSuppress(inner) => {
-            expr_cannot_rebind_local(inner, var, by_value)
-        }
-        ExprKind::InstanceOf { value, .. } => expr_cannot_rebind_local(value, var, by_value),
-        ExprKind::PropertyAccess { object, .. } | ExprKind::NullsafePropertyAccess { object, .. } => {
-            expr_cannot_rebind_local(object, var, by_value)
-        }
-        ExprKind::MethodCall { object, method, args } | ExprKind::NullsafeMethodCall { object, method, args } => {
-            expr_cannot_rebind_local(object, var, by_value)
-                && arguments_keep(Some(RebindCallee::Method(method.as_str())), args)
-        }
-        ExprKind::FunctionCall { name, args } => {
-            crate::names::php_symbol_key(name.as_str()) != "extract"
-                && arguments_keep(Some(RebindCallee::Function(name.as_str())), args)
-        }
-        _ => false,
     }
 }

@@ -205,6 +205,24 @@ impl Checker {
                         } else {
                             ty
                         };
+                        // Keep the body environment aligned with the widened ABI slot the
+                        // signature builders publish for fileinfo's runtime-checked params.
+                        // A userland class named `finfo` keeps its declared storage.
+                        let ty = if self
+                            .classes
+                            .get(&class.name)
+                            .is_some_and(|info| info.is_internal)
+                            || self.internal_class_decls.contains(&class.name)
+                        {
+                            crate::fileinfo_prelude::abi::widened_method_param(
+                                &class.name,
+                                &method.name,
+                                i,
+                            )
+                            .unwrap_or(ty)
+                        } else {
+                            ty
+                        };
                         // A DECLARED `callable(A): B` parameter also types its own invocation.
                         // Methods never populated this channel at all, so `$f($this->value)`
                         // inside a generic method answered `mixed` and the value it produced was
@@ -369,7 +387,14 @@ impl Checker {
                         continue;
                     }
                     if let Some((_, (_, ty))) = ci.visible_property(prop_name) {
-                        let param_ty = if *is_ref { PhpType::Mixed } else { ty.clone() };
+                        // An untyped property with no default starts as `Void`; feeding that
+                        // back into the parameter would make the constructor assign `Void` to
+                        // `Void` and lose the runtime dispatch PHP gives an untyped parameter.
+                        let param_ty = if *is_ref || matches!(ty, PhpType::Void) {
+                            PhpType::Mixed
+                        } else {
+                            ty.clone()
+                        };
                         method_env.insert(pname.clone(), param_ty.clone());
                         if let Some(ci_mut) = self.classes.get_mut(&class.name) {
                             if let Some(sig) = ci_mut.methods.get_mut("__construct") {

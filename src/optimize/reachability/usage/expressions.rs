@@ -305,6 +305,16 @@ impl Scanner<'_> {
         for helper in crate::builtins::gmp::prelude_helpers_for(&key) {
             self.record_callable(helper);
         }
+        for helper in crate::builtins::sodium::prelude_helpers_for(&key) {
+            self.record_callable(helper);
+        }
+        for helper in crate::builtins::system::prelude_helpers_for(&key) {
+            self.record_callable(helper);
+        }
+        // The Intl registry builtins' EIR lowerings call the synthetic AST bridge helpers.
+        for helper in crate::intl::prelude_helpers_for(&key) {
+            self.record_callable(helper);
+        }
         let normalized = self.normalized_function_arguments(&key, args);
         let first = normalized.first().map(unwrap_named_arg);
         match key.as_str() {
@@ -392,7 +402,7 @@ impl Scanner<'_> {
                 } else if allow_string { self.usage.hazards.dynamic_class = true; }
                 self.scan_class_argument(name, args, 1, false);
             }
-            "stream_wrapper_register" | "stream_filter_register" => {
+            "stream_wrapper_register" | "stream_register_wrapper" | "stream_filter_register" => {
                 self.scan_class_argument(name, args, 1, true);
                 self.usage.hazards.dynamic_method = true;
             }
@@ -962,6 +972,7 @@ impl Scanner<'_> {
             StaticReceiver::Named(name) => Some(self.class_key(name.as_str())),
             StaticReceiver::Self_ | StaticReceiver::Static => self.current_class.as_deref().map(php_symbol_key),
             StaticReceiver::Parent => self.parent_class.as_deref().map(php_symbol_key),
+            StaticReceiver::Dynamic(_) => None,
         }
     }
 
@@ -969,7 +980,14 @@ impl Scanner<'_> {
     pub(super) fn remember_assignment(&mut self, name: &str, value: &Expr) {
         self.definitely_non_object_variables.remove(name);
         let classes = self.expr_classes(value);
-        if classes.is_empty() {
+        // A checker-known non-object return (for example `DateTime::__elephc_timezone_ids():
+        // array`) makes the assigned local non-iterable through the protocol methods, so a
+        // later `foreach ($ids as ...)` must not record wildcard iterator edges. String and
+        // array callables still need the callable tracking below.
+        if !self.expr_may_be_object(value) {
+            self.variable_classes.remove(name);
+            self.definitely_non_object_variables.insert(name.to_string());
+        } else if classes.is_empty() {
             self.forget_variable(name);
         } else if !self.invalidated_variables.contains(name) {
             self.variable_classes
@@ -1051,6 +1069,26 @@ impl Scanner<'_> {
             | ExprKind::BufferNew { .. }
             | ExprKind::Cast { .. }
             | ExprKind::PtrCast { .. } => false,
+            // A call whose checker-known return cannot be an object never needs an
+            // iteration-protocol edge. Without this, `foreach (DateTime::__elephc_timezone_ids()
+            // as ...)` recorded wildcard `getIterator`/`rewind`/... methods on every live class,
+            // pulling the PDO statement iterator graph into a program that never iterates it.
+            ExprKind::FunctionCall { name, .. } => self
+                .call_signatures
+                .and_then(|index| index.function_returns_object(name))
+                .unwrap_or(true),
+            ExprKind::StaticMethodCall { receiver, method, .. } => {
+                let classes = self.receiver_class(receiver).into_iter().collect::<HashSet<_>>();
+                self.call_signatures
+                    .and_then(|index| index.method_returns_object(&classes, method, true))
+                    .unwrap_or(true)
+            }
+            ExprKind::MethodCall { object, method, .. } => {
+                let classes = self.expr_classes(object);
+                self.call_signatures
+                    .and_then(|index| index.method_returns_object(&classes, method, false))
+                    .unwrap_or(true)
+            }
             _ => true,
         }
     }
@@ -1243,7 +1281,16 @@ impl Scanner<'_> {
     /// Records a free-function/extern callable key.
     pub(super) fn record_callable(&mut self, name: &str) -> String {
         let key = php_symbol_key(name.trim_start_matches('\\'));
-        self.usage.functions.insert(key.clone()); self.usage.externs.insert(key.clone()); key
+        self.usage.functions.insert(key.clone()); self.usage.externs.insert(key.clone());
+        // The proc_open() family's lowerings call their `__elephc_proc_*` prelude twins (and
+        // `proc_open()` a second pipes helper) directly. Root them here rather than at direct
+        // call sites, so `call_user_func('proc_nice', 0)` and other callable references to a
+        // proc builtin keep the helpers alive too.
+        for helper in crate::builtins::proc::prelude_helpers_for(&key) {
+            self.usage.functions.insert(helper.to_string());
+            self.usage.externs.insert(helper.to_string());
+        }
+        key
     }
 
     /// Records a class key and applies conservative Reflection hazards.
@@ -1377,12 +1424,21 @@ mod tests {
     const CALLBACK_BUILTINS: &[&str] = &[
         "array_all",
         "array_any",
+        "array_diff_uassoc",
+        "array_diff_ukey",
         "array_filter",
         "array_find",
+        "array_find_key",
+        "array_intersect_uassoc",
+        "array_intersect_ukey",
         "array_map",
         "array_reduce",
         "array_udiff",
+        "array_udiff_assoc",
+        "array_udiff_uassoc",
         "array_uintersect",
+        "array_uintersect_assoc",
+        "array_uintersect_uassoc",
         "array_walk",
         "array_walk_recursive",
         "call_user_func",
@@ -1392,6 +1448,7 @@ mod tests {
         "ob_start",
         "pcntl_signal",
         "preg_replace_callback",
+        "register_shutdown_function",
         "set_error_handler",
         "set_exception_handler",
         "spl_autoload_register",

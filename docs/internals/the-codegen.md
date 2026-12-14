@@ -87,8 +87,10 @@ Function-local references to named globals borrow the process symbol address thr
 The boxed symbol owns its payload. A per-emission inventory over all function tables
 selects the existing persistent Mixed publisher for ordinary writes to referenced
 globals, keeping captured wrapper identity and publishing before payload retirement.
-This corrects local alias values, global rebinding, snapshots and destructor ordering;
-it does not implement the general `$GLOBALS` symbol-table view or indexed unset.
+This corrects local alias values, global rebinding, snapshots and destructor ordering.
+The `$GLOBALS` view is a literal-name projection backed by per-global written markers:
+`unset($GLOBALS['name'])` clears the binding, dynamic keys are rejected, and nested
+element writes through a literal key still do not write back.
 
 Finite string-callable analysis keeps CFG local states sparse. An absent slot
 means unknown; joins retain a finite fact only when both predecessors have it,
@@ -356,7 +358,8 @@ add/subtract/multiply results from checked integer or proven numeric Mixed
 operations, plus numeric increments or decrements, whose complete pointer lifetime
 remains in the current activation. Numeric observations and one ordinary local
 are permitted, including a declared integer return check or a declared `int`
-property narrowing (`PropertyBoundaryCheckedToInt`), whose result copies the payload
+property narrowing (`PropertyBoundaryCheckedToInt`) or a typed `int` local's
+narrowing (`TypedLocalCheckedToInt`) that no pass fused, whose result copies the payload
 and preserves its TypeError guard. That narrowing is why `$this->count++` on a
 declared `int` property stores a raw word without a heap cell. A checked result may also feed another
 closed numeric add/subtract/multiply or increment; every input must be proven
@@ -1004,6 +1007,40 @@ allocation. Saves precede `__rt_web_reset`, since request reset can also call
 runtime helpers; restores follow request cleanup and precede the return to Rust.
 This keeps Rust-owned state intact after JSON output in worker, pool, and
 per-request isolation.
+
+### Library export host boundary
+
+A C host calls `--emit cdylib` and `--emit staticlib` exports and expects SysV
+x86_64's callee-saved registers back intact. The export wrappers reach runtime
+helpers that use `r12`-`r15` as scratch without saving them, such as
+`__rt_fread` through a stream filter. On SysV x86_64, every C entry that reaches
+compiled or runtime code therefore starts with the same callee-saved shim as the
+eval bridge and the `--web` entry (`Emitter::label_global_c_entry`). That covers
+every `#[Export]` wrapper, scalar or owned-string, `elephc_init`,
+`elephc_shutdown` and `elephc_free`, and phpext's
+`elephc_php_native_object_retain`. The runtime entries that Rust bridges call
+through `extern "C"` carry it as well: the mbstring live-variable callbacks
+(`elephc_mbstring_variable_*_v1`) and the filter bridge's `__rt_filter_preg_match`.
+
+The shim pushes `rbx` and `r12`-`r15`. It copies the host's stack-passed
+argument words and calls the wrapper body. The body's label is assembler-local
+(`.L` on ELF, `L` on Mach-O), so no export name can collide with it. Export C
+names under the reserved runtime and bridge prefixes (`__elephc_`, `__rt_`,
+`elephc_php_`, `elephc_mbstring_`, `elephc_probe_`) are rejected at compile time.
+The `__elephc_eval_*` family stays with `label_global`, which shims its Rust-called
+entries once and leaves the self-saving callable invokers alone. The pushes come before the body's
+`_setjmp`. Every exit of the body is a `ret` into the shim, which pops the
+registers: success, PHP exception, allocation and runtime failure, invalid
+arguments, and the paths after a `_longjmp` landing. Under `--with-apm` the
+trampoline calls only the Rust probes and the renamed wrapper, which keeps the
+shim. The shim adds five pushes and five pops per call on x86_64. Phpext thunks
+keep their own frame-slot saves.
+
+AArch64 entries need no shim. The wrappers do not touch `x19`-`x28` or
+`d8`-`d15`. Compiled frames save the callee-saved registers they use, and
+`_longjmp` restores the values captured by `_setjmp`. Issue #378 tracks the
+separate audit of runtime helpers that use callee-saved registers as scratch.
+This boundary does not depend on that audit.
 
 ### Inline wrappers and branch reach
 

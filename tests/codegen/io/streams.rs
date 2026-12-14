@@ -374,7 +374,7 @@ fn test_fgetcsv() {
         r#"<?php
 file_put_contents("data.csv", "alice,30,NY\n");
 $f = fopen("data.csv", "r");
-$row = fgetcsv($f);
+$row = fgetcsv($f, escape: "\\");
 echo $row[0];
 fclose($f);
 unlink("data.csv");
@@ -386,7 +386,7 @@ unlink("data.csv");
 
 /// Verifies the PHP manual's own `fgetcsv()` read loop terminates and yields every row.
 ///
-/// `while (($row = fgetcsv($h)) !== false)` ran forever: `fgetcsv()` was declared to return
+/// `while (($row = fgetcsv($h, escape: "\\")) !== false)` ran forever: `fgetcsv()` was declared to return
 /// `array<string>` and answered an empty array at end of file, which is never `!== false`.
 /// Three things had to agree for the idiom to work — the runtime signalling EOF distinctly,
 /// the declared type carrying a `false` arm (as `False`, not `Bool`, so the guard can strip
@@ -400,7 +400,7 @@ fn test_fgetcsv_manual_read_loop_terminates_and_narrows() {
 file_put_contents("rows.csv", "a,b,c\n1,2,3\n\nx,y,z\n");
 $h = fopen("rows.csv", "r");
 $n = 0;
-while (($row = fgetcsv($h)) !== false) {
+while (($row = fgetcsv($h, escape: "\\")) !== false) {
     $n += 1;
     echo "[", count($row), ":", $row[0], "]";
 }
@@ -427,13 +427,13 @@ fn test_while_guard_narrowing_does_not_outlive_the_loop() {
 file_put_contents("w.csv", "a,b\nc,d\n");
 $h = fopen("w.csv", "r");
 $seen = 0;
-while (($row = fgetcsv($h)) !== false) {
+while (($row = fgetcsv($h, escape: "\\")) !== false) {
     $seen += count($row);
 }
 fclose($h);
 echo "seen=", $seen, " after=", var_export($row, true), "|";
 $h = fopen("w.csv", "r");
-while (($r2 = fgetcsv($h)) !== false) {
+while (($r2 = fgetcsv($h, escape: "\\")) !== false) {
     break;
 }
 fclose($h);
@@ -452,7 +452,7 @@ fn test_fputcsv() {
         r#"<?php
 $f = fopen("out.csv", "w");
 $data = ["hello", "world"];
-fputcsv($f, $data);
+fputcsv($f, $data, escape: "\\");
 fclose($f);
 $content = file_get_contents("out.csv");
 echo trim($content);
@@ -1165,9 +1165,9 @@ fclose($m);
 /// transliterates); the second that a `//TRANSLIT` filter approximates it on both writes.
 ///
 /// glibc keeps the options on each descriptor, so this passes on Linux before and after the
-/// fix and can only fail on macOS. The bridge call comes first because it installs the UTF-8
-/// `LC_CTYPE` that glibc's `//TRANSLIT` needs. The approximation is the platform iconv's: `e`
-/// under glibc, `'e` under Apple's.
+/// fix and can only fail on macOS. glibc's `//TRANSLIT` needs a UTF-8 `LC_CTYPE`, which the
+/// program has from its first statement: it starts in PHP's `C.UTF-8`. The approximation is
+/// the platform iconv's: `e` under glibc, `'e` under Apple's.
 #[test]
 fn test_stream_filter_iconv_write_keeps_its_options_across_bridge_conversions() {
     let out = compile_and_run(
@@ -1742,6 +1742,20 @@ fn test_fopen_data_uri_invalid_returns_false() {
         r#"<?php $d = fopen("data://no-comma-here", "r"); echo is_bool($d) ? "false" : "resource";"#,
     );
     assert_eq!(out, "false");
+}
+
+/// `file_get_contents("data://…")` decodes the URI at compile time, exactly like the `fopen`
+/// path, for a base64 payload, a percent-encoded payload, and an empty media type.
+#[test]
+fn test_file_get_contents_data_uri_decodes_at_compile_time() {
+    let out = compile_and_run(
+        r#"<?php
+echo file_get_contents("data://text/plain;base64,SGVsbG8gd29ybGQ="), "|";
+echo file_get_contents("data://text/plain,Hello%20raw%2Bworld"), "|";
+echo file_get_contents("data://,plain");
+"#,
+    );
+    assert_eq!(out, "Hello world|Hello raw+world|plain");
 }
 
 /// One PHAR entry for the test builder: archive name, recorded uncompressed
@@ -2796,7 +2810,7 @@ echo $p["a.txt"]->getContent();
     std::fs::remove_file(&path).ok();
 
     assert!(
-        !strict.success && strict.stdout.contains("UnexpectedValueException"),
+        !strict.success && strict.stderr.contains("UnexpectedValueException"),
         "default policy must reject the unsigned archive: status={:?} stdout={:?} stderr={:?}",
         strict.status,
         strict.stdout,
@@ -3589,6 +3603,21 @@ echo stream_socket_server("tcp://999.1.2.3:80") === false ? "b" : "B";
 "#,
     );
     assert_eq!(out, "ab");
+}
+
+/// `stream_socket_server()`'s by-reference `$errno`/`$errstr` outputs are write-only and
+/// undefined before the call, so the auto-vivify pass declares them like a declared function's
+/// by-reference output. Reading them afterwards must not be an "Undefined variable".
+#[test]
+fn test_stream_socket_server_by_ref_error_outputs_are_declared() {
+    let out = compile_and_run(
+        r#"<?php
+$server = stream_socket_server("tcp://127.0.0.1:0", $errno, $errstr);
+echo is_resource($server) ? "ok" : "fail";
+echo ":", $errno === null && $errstr === null ? "unset" : "set";
+"#,
+    );
+    assert_eq!(out, "ok:unset");
 }
 
 /// Verifies compiled PHP output for stream socket client connects to server.
@@ -6409,11 +6438,11 @@ echo fclose($f) ? "1" : "0";
 /// Verifies compiled PHP output for fopen user wrapper fputcsv routes through stream write.
 #[test]
 fn test_fopen_user_wrapper_fputcsv_routes_through_stream_write() {
-    // fputcsv() on a userspace-wrapper resource must route its field/separator/
-    // quote/newline segments into the wrapper's stream_write (via __rt_fd_write's
-    // synthetic-fd dispatch) instead of a raw write to a real fd. The wrapper
-    // echoes each chunk, so stdout reconstructs the exact CSV bytes: a plain row,
-    // then a row whose first field embeds a comma and is therefore CSV-quoted.
+    // fputcsv() on a userspace-wrapper resource must route each formatted record
+    // into the wrapper's stream_write (via __rt_fd_write's synthetic-fd dispatch)
+    // instead of a raw write to a real fd. The wrapper echoes each chunk, so stdout
+    // reconstructs the exact CSV bytes: a plain row, then a row whose first field
+    // embeds a comma and is therefore CSV-quoted.
     let out = compile_and_run(
         r#"<?php
 class CsvW {
@@ -6423,8 +6452,8 @@ class CsvW {
 }
 stream_wrapper_register("csv", "CsvW");
 $f = fopen("csv://x", "w");
-fputcsv($f, ["a", "b", "c"]);
-fputcsv($f, ["x,y", "z"]);
+fputcsv($f, ["a", "b", "c"], escape: "\\");
+fputcsv($f, ["x,y", "z"], escape: "\\");
 fclose($f);
 "#,
     );
@@ -6525,11 +6554,12 @@ stream_wrapper_register("ww","W");
 $f=fopen("ww://x","r");
 $x = stream_get_contents($f);
 echo "[$x]";
+echo "|open=" . gettype($f);
 fclose($f);
 echo "|t=" . gettype($f);
 "#,
     );
-    assert_eq!(out, "[hello, world!]|t=resource");
+    assert_eq!(out, "[hello, world!]|open=resource|t=resource (closed)");
 }
 
 /// Verifies compiled PHP output for fopen user wrapper fpassthru writes and counts.
@@ -6551,11 +6581,12 @@ stream_wrapper_register("ww","W");
 $f=fopen("ww://x","r");
 $n=fpassthru($f);
 echo "|n=$n";
+echo "|open=" . gettype($f);
 fclose($f);
 echo "|t=" . gettype($f);
 "#,
     );
-    assert_eq!(out, "Hello, world!|n=13|t=resource");
+    assert_eq!(out, "Hello, world!|n=13|open=resource|t=resource (closed)");
 }
 
 /// Verifies compiled PHP output for fopen user wrapper fgets reads lines.
@@ -6576,11 +6607,12 @@ class W {
 stream_wrapper_register("ww","W");
 $f=fopen("ww://x","r");
 while (($l = fgets($f)) !== false) { echo "[" . rtrim($l, "\n") . "]"; }
+echo "|open=" . gettype($f);
 fclose($f);
 echo "|t=" . gettype($f);
 "#,
     );
-    assert_eq!(out, "[line1][line2][last]|t=resource");
+    assert_eq!(out, "[line1][line2][last]|open=resource|t=resource (closed)");
 }
 
 /// Verifies compiled PHP output for fopen user wrapper fscanf reads through stream read.
@@ -6629,11 +6661,12 @@ $dst=fopen("php://temp","r+");
 $n=stream_copy_to_stream($src,$dst);
 rewind($dst);
 echo "n=$n|got=[" . stream_get_contents($dst) . "]";
+echo "|open=" . gettype($src);
 fclose($src); fclose($dst);
 echo "|st=" . gettype($src);
 "#,
     );
-    assert_eq!(out, "n=13|got=[copy-me-over!]|st=resource");
+    assert_eq!(out, "n=13|got=[copy-me-over!]|open=resource|st=resource (closed)");
 }
 
 /// Verifies compiled PHP output for fopen user wrapper ftell dispatches to stream tell.
@@ -7025,8 +7058,8 @@ class LW {
 }
 stream_wrapper_register("lw", "LW");
 $g = fopen("lw://x", "r");
-$r1 = fgetcsv($g);
-$r2 = fgetcsv($g);
+$r1 = fgetcsv($g, escape: "\\");
+$r2 = fgetcsv($g, escape: "\\");
 echo implode("|", $r1) . ":" . implode("|", $r2);
 fclose($g);
 echo "/";
@@ -7722,6 +7755,9 @@ echo ($again === $first ? "1" : "0");
 }
 
 /// Verifies compiled PHP output for closedir allows directory handle reuse.
+///
+/// Like PHP, a closed directory handle no longer satisfies `is_resource()`;
+/// the reuse assertion is that a freshly opened handle still reads entries.
 #[test]
 fn test_closedir_allows_directory_handle_reuse() {
     let out = compile_and_run(
@@ -7731,12 +7767,13 @@ $d1 = opendir("cd");
 closedir($d1);
 $d2 = opendir("cd");
 $e = readdir($d2);
+echo (is_resource($d2) ? "open|" : "?|");
 closedir($d2);
-echo (is_resource($d2) ? "r" : "?");
+echo (is_resource($d2) ? "?|" : "closed|");
 echo (is_string($e) ? "ok" : "no");
 "#,
     );
-    assert_eq!(out, "rok");
+    assert_eq!(out, "open|closed|ok");
 }
 
 /// Verifies compiled PHP output for array literal of resources round trips.

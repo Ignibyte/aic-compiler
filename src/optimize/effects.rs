@@ -119,6 +119,17 @@ pub(super) fn block_may_throw(stmts: &[Stmt]) -> bool {
             .any(|stmt| !active_stmt_thrown_types(stmt).is_empty())
 }
 
+/// Adds the `TypeError` a declared scalar local raises when a stored value fails its binding.
+///
+/// The checker records such a stored value's span (or an `int` local's `++`/`--`) among the
+/// runtime-checked sites (`Checker::bind_declared_scalar_local`); EIR lowering checks it with
+/// the scalar parameter rule. Without this, a `try` around the store looked unable to throw.
+pub(super) fn typed_local_store_effect(value: &Expr, effect: Effect) -> Effect {
+    if super::binding_decisions::is_scalar_guard_site(value.span) {
+        effect.with_may_throw()
+    } else { effect }
+}
+
 /// Returns true if `stmt` may throw, including a destructor run by implicit retirement.
 pub(super) fn stmt_may_throw(stmt: &Stmt) -> bool {
     stmt_effect(stmt).may_throw || !active_stmt_thrown_types(stmt).is_empty()
@@ -146,7 +157,7 @@ pub(super) fn stmt_effect(stmt: &Stmt) -> Effect {
         StmtKind::Throw(expr) => expr_effect(expr).with_side_effects().with_may_throw(),
         StmtKind::Assign { name, value }
         | StmtKind::TypedAssign { name, value, .. } => {
-            let effect = expr_effect(value).with_side_effects();
+            let effect = typed_local_store_effect(value, expr_effect(value).with_side_effects());
             if is_reference_volatile(name) {
                 // A property-backed alias can validate or invoke Stringable callbacks.
                 effect.with_may_throw().with_writes_globals()
@@ -162,6 +173,16 @@ pub(super) fn stmt_effect(stmt: &Stmt) -> Effect {
             .with_writes_globals(),
         StmtKind::ArrayPush { value, .. } | StmtKind::StaticPropertyArrayPush { value, .. } => {
             expr_effect(value).with_side_effects().with_may_throw()
+        }
+        // `$GLOBALS['name'] = …` writes the program-global `name` (the lowering routes it to
+        // `StoreGlobal`), so a function containing it must be flagged as a global writer —
+        // that is what lets the top-level `writes_globals` guard invalidate every local.
+        StmtKind::ArrayAssign { array, index, value } if array == "GLOBALS" => {
+            expr_effect(index)
+                .combine(expr_effect(value))
+                .with_side_effects()
+                .with_may_throw()
+                .with_writes_globals()
         }
         StmtKind::ArrayAssign { index, value, .. }
         | StmtKind::PropertyArrayAssign { index, value, .. }
@@ -439,7 +460,7 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
             ..
         } => block_effect(prelude)
             .combine(expr_effect(target))
-            .combine(expr_effect(value))
+            .combine(typed_local_store_effect(value, expr_effect(value)))
             .combine(
                 result_target
                     .as_deref()
@@ -454,7 +475,8 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
         | ExprKind::PostIncrement(name)
         | ExprKind::PreDecrement(name)
         | ExprKind::PostDecrement(name) => {
-            let effect = Effect::PURE.with_side_effects();
+            // A declared `int` local refuses an overflowed step (the checker records it).
+            let effect = typed_local_store_effect(expr, Effect::PURE.with_side_effects());
             if is_reference_volatile(name) {
                 effect.with_may_throw().with_writes_globals()
             } else { effect }
@@ -527,12 +549,22 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
                 .iter()
                 .map(|(key, value)| expr_effect(key).combine(expr_effect(value))),
         ),
-        ExprKind::ArrayLiteralMixed(entries) => combine_effects(
-            entries
-                .iter()
-                .flat_map(|entry| entry.exprs())
-                .map(expr_effect),
-        ).with_may_throw(),
+        ExprKind::ArrayLiteralMixed(entries) => {
+            let effect = combine_effects(
+                entries
+                    .iter()
+                    .flat_map(|entry| entry.exprs())
+                    .map(expr_effect),
+            )
+            .with_may_throw();
+            // Exposing a variable as a reference makes later writes observable through the
+            // array, so the literal must never be treated as removable.
+            if entries.iter().any(|entry| entry.is_reference()) {
+                effect.with_side_effects()
+            } else {
+                effect
+            }
+        }
         ExprKind::Match {
             subject,
             arms,

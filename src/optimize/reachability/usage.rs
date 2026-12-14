@@ -379,6 +379,31 @@ impl CallSignatureIndex {
         }
     }
 
+    /// Returns whether a direct free-function call can yield an object.
+    fn function_returns_object(&self, name: &str) -> Option<bool> {
+        self.function(php_symbol_key(name.trim_start_matches('\\')).as_str())
+            .map(|signature| php_type_may_be_object(&signature.return_type))
+    }
+
+    /// Returns whether a method call can yield an object, or `None` when no signature is known.
+    fn method_returns_object(
+        &self,
+        classes: &HashSet<String>,
+        method: &str,
+        is_static: bool,
+    ) -> Option<bool> {
+        let signatures = self.method(classes, &php_symbol_key(method), is_static);
+        if signatures.is_empty() {
+            None
+        } else {
+            Some(
+                signatures
+                    .iter()
+                    .any(|signature| php_type_may_be_object(&signature.return_type)),
+            )
+        }
+    }
+
     /// Returns every checker-known class equal to or descending from one late-static root.
     fn subclasses_including(&self, root: &str) -> HashSet<String> {
         let root = php_symbol_key(root);
@@ -720,6 +745,18 @@ impl Scanner<'_> {
     fn scan_parameter_attributes(&mut self, parameter_attributes: &[Vec<AttributeGroup>]) {
         for groups in parameter_attributes {
             self.scan_attributes(groups);
+            // A `#[\SensitiveParameter]` parameter is wrapped in a `SensitiveParameterValue`
+            // whenever a frame is RENDERED. The uncaught report renders traces for every
+            // program, so this is not limited to debug_backtrace() callers — without this
+            // edge the class is pruned and codegen fails with "missing
+            // SensitiveParameterValue metadata" (the PDO prelude's constructors carry it).
+            let sensitive = groups.iter().flat_map(|group| &group.attributes).any(|attribute| {
+                attribute.name.as_canonical().eq_ignore_ascii_case("SensitiveParameter")
+            });
+            if sensitive {
+                let class = self.record_class("SensitiveParameterValue");
+                self.usage.instantiated_classes.insert(class);
+            }
         }
     }
 
@@ -888,5 +925,16 @@ fn collect_is_array_guards(condition: &Expr, variables: &mut HashSet<String>) {
             collect_is_array_guards(right, variables);
         }
         _ => {}
+    }
+}
+
+/// Returns whether a value of `ty` can be an object at runtime.
+pub(super) fn php_type_may_be_object(ty: &crate::types::PhpType) -> bool {
+    match ty {
+        crate::types::PhpType::Object(_)
+        | crate::types::PhpType::Mixed
+        | crate::types::PhpType::Callable => true,
+        crate::types::PhpType::Union(types) => types.iter().any(php_type_may_be_object),
+        _ => false,
     }
 }

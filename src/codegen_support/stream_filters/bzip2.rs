@@ -16,9 +16,7 @@
 //!   per-program USER asm; the shared runtime reaches them indirectly through
 //!   the `_bz2_fwrite_fn` / `_bz2_close_fn` slots, so non-bzip2 programs never
 //!   link `-lbz2`. The write-filter table entry is id 10 and the per-fd handle
-//!   lives in `_bzstream_handles`; the attach sets BOTH. The attach lowering
-//!   refuses a descriptor past `fd_tables::FD_TABLE_SLOTS`, and both helpers
-//!   treat such a descriptor as having no stream attached.
+//!   lives in `_bzstream_handles`; the attach sets BOTH.
 //! - `bzip2.decompress` reuses the already-shipped `compress.bzip2://` read core
 //!   (`compress_bzip2_stream::emit_arm64`/`emit_x86_64`): slurp the whole
 //!   compressed stream, one-shot `BZ2_bzBuffToBuffDecompress`, write to a temp
@@ -32,6 +30,7 @@
 
 use crate::codegen_support::abi;
 use crate::codegen_support::emit::Emitter;
+use crate::codegen_support::fd_tables::{self, FdTable};
 
 /// Size of the libbz2 `bz_stream` struct on LP64 targets, in bytes.
 const BZ_STREAM_SIZE: i64 = 80;
@@ -75,7 +74,6 @@ pub(crate) fn emit_compress_arm64(
     // Output: x0 = the input payload length (bytes "written").
     // ================================================================
     emitter.label(fwrite_label);
-    crate::codegen_support::fd_tables::emit_branch_if_fd_out_of_table(emitter, "x0", &format!("{}_no_slot", fwrite_label));
     emitter.instruction("sub sp, sp, #48");                                     // frame: [0]=fd [8]=length [16]=bz_stream ptr [32]=x29 [40]=x30
     emitter.instruction("stp x29, x30, [sp, #32]");                             // save frame pointer and return address
     emitter.instruction("add x29, sp, #32");                                    // establish the helper frame pointer
@@ -83,8 +81,8 @@ pub(crate) fn emit_compress_arm64(
     emitter.instruction("str x2, [sp, #8]");                                    // save the payload length as the return value
 
     // -- load this descriptor's bz_stream handle and seed the input window --
-    abi::emit_symbol_address(emitter, "x9", "_bzstream_handles");
-    emitter.instruction("ldr x10, [x9, x0, lsl #3]");                           // x10 = bz_stream pointer for this descriptor
+    fd_tables::emit_fd_slot_address(emitter, FdTable::BzstreamHandles, "x0", "x9", "x10");
+    emitter.instruction("ldr x10, [x9]");                                       // x10 = bz_stream pointer for this descriptor
     emitter.instruction("str x10, [sp, #16]");                                  // save the bz_stream pointer across the calls
     emitter.instruction("str x1, [x10, #0]");                                   // bz_stream.next_in = payload pointer
     emitter.instruction("str w2, [x10, #8]");                                   // bz_stream.avail_in = payload length
@@ -121,9 +119,6 @@ pub(crate) fn emit_compress_arm64(
     emitter.instruction("ldp x29, x30, [sp, #32]");                             // restore frame pointer and return address
     emitter.instruction("add sp, sp, #48");                                     // release the helper frame
     emitter.instruction("ret");                                                 // return the bytes-consumed count
-    emitter.label(&format!("{}_no_slot", fwrite_label));
-    emitter.instruction("mov x0, #0");                                          // a descriptor with no table slot has no filter: nothing written
-    emitter.instruction("ret");                                                 // return zero bytes consumed
 
     // ================================================================
     // bzip2 compress close helper.
@@ -133,9 +128,8 @@ pub(crate) fn emit_compress_arm64(
     emitter.instruction("sub sp, sp, #48");                                     // frame: [0]=fd [8]=bz_stream [16]=ret code [32]=x29 [40]=x30
     emitter.instruction("stp x29, x30, [sp, #32]");                             // save frame pointer and return address
     emitter.instruction("add x29, sp, #32");                                    // establish the helper frame pointer
-    crate::codegen_support::fd_tables::emit_branch_if_fd_out_of_table(emitter, "x0", &format!("{}_done", close_label));
-    abi::emit_symbol_address(emitter, "x9", "_bzstream_handles");
-    emitter.instruction("ldr x10, [x9, x0, lsl #3]");                           // x10 = bz_stream pointer for this descriptor
+    fd_tables::emit_fd_slot_address(emitter, FdTable::BzstreamHandles, "x0", "x9", "x10");
+    emitter.instruction("ldr x10, [x9]");                                       // x10 = bz_stream pointer for this descriptor
     emitter.instruction(&format!("cbz x10, {}_done", close_label));             // nothing to flush when no filter is attached
     emitter.instruction("str x0, [sp, #0]");                                    // save the file descriptor across compress calls
     emitter.instruction("str x10, [sp, #8]");                                   // save the bz_stream pointer
@@ -172,8 +166,8 @@ pub(crate) fn emit_compress_arm64(
     emitter.instruction("ldr x0, [sp, #8]");                                    // arg 0 = bz_stream pointer
     emitter.bl_c("BZ2_bzCompressEnd"); // release libbz2's internal compress state
     emitter.instruction("ldr x0, [sp, #0]");                                    // reload the file descriptor
-    abi::emit_symbol_address(emitter, "x9", "_bzstream_handles");
-    emitter.instruction("str xzr, [x9, x0, lsl #3]");                           // clear this descriptor's bz_stream handle
+    fd_tables::emit_fd_slot_address(emitter, FdTable::BzstreamHandles, "x0", "x9", "x10");
+    emitter.instruction("str xzr, [x9]");                                       // clear this descriptor's bz_stream handle
     emitter.label(&format!("{}_done", close_label));
     emitter.instruction("ldp x29, x30, [sp, #32]");                             // restore frame pointer and return address
     emitter.instruction("add sp, sp, #48");                                     // release the helper frame
@@ -211,11 +205,11 @@ pub(crate) fn emit_compress_arm64(
     // -- register the handle and mark the descriptor's write filter as bzip2 --
     emitter.instruction("ldr x0, [sp, #0]");                                    // reload the file descriptor
     emitter.instruction("ldr x10, [sp, #8]");                                   // reload the bz_stream pointer
-    abi::emit_symbol_address(emitter, "x9", "_bzstream_handles");
-    emitter.instruction("str x10, [x9, x0, lsl #3]");                           // store the bz_stream handle for this descriptor
-    abi::emit_symbol_address(emitter, "x9", "_stream_write_filters");
+    fd_tables::emit_fd_slot_grow_address(emitter, FdTable::BzstreamHandles, "x0", "x9");
+    emitter.instruction("str x10, [x9]");                                       // store the bz_stream handle for this descriptor
+    fd_tables::emit_fd_slot_grow_address(emitter, FdTable::WriteFilters, "x0", "x9");
     emitter.instruction("mov w11, #10");                                        // write-filter id 10 = bzip2.compress
-    emitter.instruction("strb w11, [x9, x0]");                                  // record the bzip2 write filter for this descriptor
+    emitter.instruction("strb w11, [x9]");                                      // record the bzip2 write filter for this descriptor
 
     // -- publish the helper addresses so __rt_fwrite / fclose can call them --
     abi::emit_symbol_address(emitter, "x11", fwrite_label);
@@ -254,7 +248,6 @@ pub(crate) fn emit_compress_x86_64(
     // Output: rax = the input payload length (bytes "written").
     // ================================================================
     emitter.label(fwrite_label);
-    crate::codegen_support::fd_tables::emit_branch_if_fd_out_of_table(emitter, "rdi", &format!("{}_no_slot", fwrite_label));
     emitter.instruction("push rbp");                                            // preserve the caller frame pointer
     emitter.instruction("mov rbp, rsp");                                        // establish the helper frame pointer
     emitter.instruction("sub rsp, 32");                                         // frame: [-8]=fd [-16]=length [-24]=bz_stream
@@ -262,8 +255,8 @@ pub(crate) fn emit_compress_x86_64(
     emitter.instruction("mov QWORD PTR [rbp - 16], rdx");                       // save the payload length as the return value
 
     // -- load this descriptor's bz_stream handle and seed the input window --
-    abi::emit_symbol_address(emitter, "r9", "_bzstream_handles"); // bz_stream handle table base
-    emitter.instruction("mov r10, QWORD PTR [r9 + rdi*8]");                     // r10 = bz_stream pointer for this descriptor
+    fd_tables::emit_fd_slot_address(emitter, FdTable::BzstreamHandles, "rdi", "r9", "r10");
+    emitter.instruction("mov r10, QWORD PTR [r9]");                             // r10 = bz_stream pointer for this descriptor
     emitter.instruction("mov QWORD PTR [rbp - 24], r10");                       // save the bz_stream pointer
     emitter.instruction("mov QWORD PTR [r10 + 0], rsi");                        // bz_stream.next_in = payload pointer
     emitter.instruction("mov DWORD PTR [r10 + 8], edx");                        // bz_stream.avail_in = payload length
@@ -296,9 +289,6 @@ pub(crate) fn emit_compress_x86_64(
     emitter.instruction("add rsp, 32");                                         // release the helper frame
     emitter.instruction("pop rbp");                                             // restore the caller frame pointer
     emitter.instruction("ret");                                                 // return the bytes-consumed count
-    emitter.label(&format!("{}_no_slot", fwrite_label));
-    emitter.instruction("xor eax, eax");                                        // a descriptor with no table slot has no filter: nothing written
-    emitter.instruction("ret");                                                 // return zero bytes consumed
 
     // ================================================================
     // bzip2 compress close helper.
@@ -308,9 +298,8 @@ pub(crate) fn emit_compress_x86_64(
     emitter.instruction("push rbp");                                            // preserve the caller frame pointer
     emitter.instruction("mov rbp, rsp");                                        // establish the helper frame pointer
     emitter.instruction("sub rsp, 32");                                         // frame: [-8]=fd [-16]=bz_stream [-24]=ret code
-    crate::codegen_support::fd_tables::emit_branch_if_fd_out_of_table(emitter, "rdi", &format!("{}_done", close_label));
-    abi::emit_symbol_address(emitter, "r9", "_bzstream_handles"); // bz_stream handle table base
-    emitter.instruction("mov r10, QWORD PTR [r9 + rdi*8]");                     // r10 = bz_stream pointer for this descriptor
+    fd_tables::emit_fd_slot_address(emitter, FdTable::BzstreamHandles, "rdi", "r9", "r10");
+    emitter.instruction("mov r10, QWORD PTR [r9]");                             // r10 = bz_stream pointer for this descriptor
     emitter.instruction("test r10, r10");                                       // is a compress stream attached to this descriptor?
     emitter.instruction(&format!("jz {}_done", close_label));                   // nothing to flush when no filter is attached
     emitter.instruction("mov QWORD PTR [rbp - 8], rdi");                        // save the file descriptor across compress calls
@@ -343,8 +332,8 @@ pub(crate) fn emit_compress_x86_64(
     emitter.instruction("mov rdi, QWORD PTR [rbp - 16]");                       // arg 0 = bz_stream pointer
     emitter.instruction("call BZ2_bzCompressEnd");                              // release libbz2's internal compress state
     emitter.instruction("mov rdi, QWORD PTR [rbp - 8]");                        // reload the file descriptor
-    abi::emit_symbol_address(emitter, "r9", "_bzstream_handles"); // bz_stream handle table base
-    emitter.instruction("mov QWORD PTR [r9 + rdi*8], 0");                       // clear this descriptor's bz_stream handle
+    fd_tables::emit_fd_slot_address(emitter, FdTable::BzstreamHandles, "rdi", "r9", "r10");
+    emitter.instruction("mov QWORD PTR [r9], 0");                               // clear this descriptor's bz_stream handle
     emitter.label(&format!("{}_done", close_label));
     emitter.instruction("add rsp, 32");                                         // release the helper frame
     emitter.instruction("pop rbp");                                             // restore the caller frame pointer
@@ -388,10 +377,10 @@ pub(crate) fn emit_compress_x86_64(
     // -- register the handle and mark the descriptor's write filter as bzip2 --
     emitter.instruction("mov rdi, QWORD PTR [rbp - 8]");                        // reload the file descriptor
     emitter.instruction("mov r10, QWORD PTR [rbp - 16]");                       // reload the bz_stream pointer
-    abi::emit_symbol_address(emitter, "r9", "_bzstream_handles"); // bz_stream handle table base
-    emitter.instruction("mov QWORD PTR [r9 + rdi*8], r10");                     // store the bz_stream handle for this descriptor
-    abi::emit_symbol_address(emitter, "r9", "_stream_write_filters"); // write-filter table base
-    emitter.instruction("mov BYTE PTR [r9 + rdi], 10");                         // write-filter id 10 = bzip2.compress
+    fd_tables::emit_fd_slot_grow_address(emitter, FdTable::BzstreamHandles, "rdi", "r9");
+    emitter.instruction("mov QWORD PTR [r9], r10");                             // store the bz_stream handle for this descriptor
+    fd_tables::emit_fd_slot_grow_address(emitter, FdTable::WriteFilters, "rdi", "r9");
+    emitter.instruction("mov BYTE PTR [r9], 10");                               // write-filter id 10 = bzip2.compress
 
     // -- publish the helper addresses so __rt_fwrite / fclose can call them --
     emitter.instruction(&format!("lea r10, [rip + {}]", fwrite_label));         // address of the compress fwrite helper

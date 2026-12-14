@@ -89,17 +89,21 @@ impl Symbols {
             .or_else(|| self.extern_functions.get(&key))
             .cloned()
             .or_else(|| canonical_builtin_function_name(name))
-            // The stdlib prelude declares these global functions only after name resolution
-            // (past `autoload::run`), so the resolver must already treat them as global
-            // fallbacks: an unqualified `pack()` inside `namespace App;` binds to the global
-            // function instead of the non-existent `App\pack`.
-            .or_else(|| crate::stdlib_prelude::provides(name).then(|| name.to_ascii_lowercase()))
             .or_else(|| {
                 let contract = elephc_builtin_contract::lookup(name)?;
                 (contract.kind == elephc_builtin_contract::BuiltinKind::PreludeProvided
                     && !contract.internal
                     && (!contract.extension || !crate::strict_php::is_enabled()))
                     .then(|| contract.name.to_string())
+            })
+            // `uniqid()` and `get_debug_type()` are injected by the version prelude without
+            // a shared contract, but they are still global PHP functions: an unqualified
+            // call in a namespace must record the fallback so the autoload probe can see it.
+            .or_else(|| {
+                crate::version_prelude::PROBED_FUNCTIONS
+                    .iter()
+                    .any(|probed| probed.eq_ignore_ascii_case(name))
+                    .then(|| name.to_ascii_lowercase())
             })
     }
 

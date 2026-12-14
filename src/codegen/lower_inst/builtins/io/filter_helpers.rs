@@ -8,6 +8,7 @@
 //! - Preserves target-aware ABI handling, runtime calls, and result ownership.
 
 use super::*;
+use crate::codegen_support::fd_tables::{self, FdTable};
 
 /// Shared builtin filter names and byte-table ids for literal and dynamic dispatch.
 pub(super) const BUILTIN_STREAM_FILTERS: &[(&str, u8)] = &[
@@ -81,83 +82,60 @@ pub(super) fn lower_builtin_stream_filter_attach(
 }
 
 /// Attaches a builtin filter after validating its descriptor into the integer result register.
-/// A descriptor past the per-fd tables attaches nothing and answers `false` (the fork's bound).
 pub(super) fn finish_builtin_stream_filter_attach(
     ctx: &mut FunctionContext<'_>, inst: &Instruction, id: u8,
 ) -> Result<()> {
-    let no_slot = emit_fd_slot_guard(ctx);
     abi::emit_push_reg(ctx.emitter, abi::int_result_reg(ctx.emitter));
     materialize_stream_filter_mode(ctx, inst)?;
     let skip_read = ctx.next_label("sf_skip_read");
     let skip_write = ctx.next_label("sf_skip_write");
+    let refuse = ctx.next_label("sf_refuse_synthetic");
+    let done = ctx.next_label("sf_attach_done");
     match ctx.emitter.target.arch {
         Arch::AArch64 => {
             abi::emit_pop_reg(ctx.emitter, "x1");
+            // -- wrapper/phar descriptors have no per-fd filter entry: report false, not success --
+            ctx.emitter.instruction(&format!("mov x9, #{}", fd_tables::MAX_FD)); // first synthetic (wrapper) descriptor number
+            ctx.emitter.instruction("cmp x1, x9");                              // negative or synthetic descriptor (unsigned compare)?
+            ctx.emitter.instruction(&format!("b.hs {}", refuse));               // refuse instead of silently dropping the filter
             ctx.emitter.instruction("tst x0, #1");                              // test whether STREAM_FILTER_READ is enabled
             ctx.emitter.instruction(&format!("b.eq {}", skip_read));            // skip the read-filter table when the read bit is clear
-            abi::emit_symbol_address(ctx.emitter, "x9", "_stream_read_filters");
+            fd_tables::emit_fd_slot_grow_address(ctx.emitter, FdTable::ReadFilters, "x1", "x9");
             ctx.emitter.instruction(&format!("mov w10, #{}", id));              // materialize the built-in stream-filter id
-            ctx.emitter.instruction("strb w10, [x9, x1]");                      // record the read filter for this descriptor
+            ctx.emitter.instruction("strb w10, [x9]");                          // record the read filter for this descriptor
             ctx.emitter.label(&skip_read);
             ctx.emitter.instruction("tst x0, #2");                              // test whether STREAM_FILTER_WRITE is enabled
             ctx.emitter.instruction(&format!("b.eq {}", skip_write));           // skip the write-filter table when the write bit is clear
-            abi::emit_symbol_address(ctx.emitter, "x9", "_stream_write_filters");
+            fd_tables::emit_fd_slot_grow_address(ctx.emitter, FdTable::WriteFilters, "x1", "x9");
             ctx.emitter.instruction(&format!("mov w10, #{}", id));              // materialize the built-in stream-filter id
-            ctx.emitter.instruction("strb w10, [x9, x1]");                      // record the write filter for this descriptor
+            ctx.emitter.instruction("strb w10, [x9]");                          // record the write filter for this descriptor
             ctx.emitter.label(&skip_write);
             ctx.emitter.instruction("mov x0, x1");                              // move the descriptor into the resource payload register
         }
         Arch::X86_64 => {
             abi::emit_pop_reg(ctx.emitter, "rcx");
+            // -- wrapper/phar descriptors have no per-fd filter entry: report false, not success --
+            ctx.emitter.instruction(&format!("cmp rcx, {}", fd_tables::MAX_FD)); // negative or synthetic descriptor (unsigned compare)?
+            ctx.emitter.instruction(&format!("jae {}", refuse));                // refuse instead of silently dropping the filter
             ctx.emitter.instruction("test rax, 1");                             // test whether STREAM_FILTER_READ is enabled
             ctx.emitter.instruction(&format!("jz {}", skip_read));              // skip the read-filter table when the read bit is clear
-            abi::emit_symbol_address(ctx.emitter, "r9", "_stream_read_filters"); // read-filter table base
-            ctx.emitter.instruction(
-                &format!("mov BYTE PTR [r9 + rcx], {}", id)
-            );                                                                  // record the read filter for this descriptor
+            fd_tables::emit_fd_slot_grow_address(ctx.emitter, FdTable::ReadFilters, "rcx", "r9");
+            ctx.emitter.instruction(&format!("mov BYTE PTR [r9], {}", id));     // record the read filter for this descriptor
             ctx.emitter.label(&skip_read);
             ctx.emitter.instruction("test rax, 2");                             // test whether STREAM_FILTER_WRITE is enabled
             ctx.emitter.instruction(&format!("jz {}", skip_write));             // skip the write-filter table when the write bit is clear
-            abi::emit_symbol_address(ctx.emitter, "r9", "_stream_write_filters"); // write-filter table base
-            ctx.emitter.instruction(
-                &format!("mov BYTE PTR [r9 + rcx], {}", id)
-            );                                                                  // record the write filter for this descriptor
+            fd_tables::emit_fd_slot_grow_address(ctx.emitter, FdTable::WriteFilters, "rcx", "r9");
+            ctx.emitter.instruction(&format!("mov BYTE PTR [r9], {}", id));     // record the write filter for this descriptor
             ctx.emitter.label(&skip_write);
             ctx.emitter.instruction("mov rax, rcx");                            // move the descriptor into the resource payload register
         }
     }
     emit_boxed_stream_resource(ctx);
-    emit_fd_slot_guard_false(ctx, &no_slot);
-    store_if_result(ctx, inst)
-}
-
-/// Branches to the returned label when the stream descriptor in the integer result
-/// register has no slot in the per-fd filter tables.
-///
-/// Pair it with `emit_fd_slot_guard_false` after the attach code: a descriptor past
-/// `FD_TABLE_SLOTS` cannot record a filter, so `stream_filter_append` returns false.
-pub(super) fn emit_fd_slot_guard(ctx: &mut FunctionContext<'_>) -> String {
-    let no_slot = ctx.next_label("sf_no_fd_slot");
-    let fd_reg = abi::int_result_reg(ctx.emitter);
-    crate::codegen_support::fd_tables::emit_branch_if_fd_out_of_table(ctx.emitter, fd_reg, &no_slot);
-    no_slot
-}
-
-/// Closes an `emit_fd_slot_guard`: the attached path skips ahead, and the guard's
-/// label boxes PHP false in the result register.
-pub(super) fn emit_fd_slot_guard_false(ctx: &mut FunctionContext<'_>, no_slot: &str) {
-    let done = ctx.next_label("sf_fd_slot_done");
-    match ctx.emitter.target.arch {
-        Arch::AArch64 => {
-            ctx.emitter.instruction(&format!("b {}", done));                    // keep the attached filter resource
-        }
-        Arch::X86_64 => {
-            ctx.emitter.instruction(&format!("jmp {}", done));                  // keep the attached filter resource
-        }
-    }
-    ctx.emitter.label(no_slot);
+    abi::emit_jump(ctx.emitter, &done);
+    ctx.emitter.label(&refuse);
     emit_boxed_bool(ctx, false);
     ctx.emitter.label(&done);
+    store_if_result(ctx, inst)
 }
 
 /// Materializes the stream-filter mode operand, defaulting to STREAM_FILTER_ALL.

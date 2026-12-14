@@ -9,6 +9,245 @@
 
 use super::*;
 
+/// Verifies `array_intersect()` compares boxed Mixed elements by their string rendering,
+/// including a boxed first array against a concrete string second array. The assertion asks
+/// only for values: key preservation is a separate gap shared with the typed helpers.
+#[test]
+fn test_array_intersect_compares_boxed_and_string_values() {
+    let out = compile_and_run(
+        r#"<?php
+echo implode(",", array_values(array_intersect([1, "b", 3, 4], [3, "z"]))), "|";
+echo implode(",", array_values(array_intersect([1, "2", 3], ["2", "x"])));
+"#,
+    );
+    assert_eq!(out, "3|2");
+}
+
+/// Verifies the refusal of BOXED elements did not take the typed cases with it.
+///
+/// `array_diff` and `array_unique` refuse a boxed source because they would compare cell
+/// addresses (see `test_value_comparing_builtins_refuse_boxed_elements`). The refusal has to
+/// be narrow: an `array<int>` slot IS the value, so raw comparison is the right one, and these
+/// two must keep working. `array_intersect` has its own Mixed helper and is covered below.
+/// `array_reverse` and `array_merge` share the element gate but never compare, so they still
+/// accept a boxed array — that is why the refusal sits at each comparing builtin rather than in
+/// the gate.
+#[test]
+fn test_value_comparing_builtins_still_accept_typed_elements() {
+    let out = compile_and_run(
+        r#"<?php
+echo implode(",", array_diff([1, 2, 3], [2])), "|";
+echo implode(",", array_intersect([1, 2, 3], [2, 3])), "|";
+echo implode(",", array_unique([1, 2, 2, 3])), "|";
+$boxed = [1, "b", 3];
+$more = [9, "z"];
+echo implode(",", array_reverse($boxed)), "|";
+echo implode(",", array_merge($boxed, $more));
+"#,
+    );
+    assert_eq!(out, "1,3|2,3|1,2,3|3,b,1|1,b,3,9,z");
+}
+
+/// Verifies `array_unique()` removes duplicate values; count of `[1,2,2,3,3,3]` is 3.
+#[test]
+fn test_array_unique() {
+    let out = compile_and_run(
+        r#"<?php
+$a = [1, 2, 2, 3, 3, 3];
+$b = array_unique($a);
+echo count($b);
+"#,
+    );
+    assert_eq!(out, "3");
+}
+
+/// Verifies `array_diff()` returns values from `$a` not present in `$b`; count of `[1,2,3,4]` vs `[2,4]` is 2.
+#[test]
+fn test_array_diff() {
+    let out = compile_and_run(
+        r#"<?php
+$a = [1, 2, 3, 4];
+$b = [2, 4];
+$c = array_diff($a, $b);
+echo count($c);
+"#,
+    );
+    assert_eq!(out, "2");
+}
+
+/// Verifies `array_intersect()` returns values present in both `$a` and `$b`; count of `[1,2,3,4]` vs `[2,4,6]` is 2.
+#[test]
+fn test_array_intersect() {
+    let out = compile_and_run(
+        r#"<?php
+$a = [1, 2, 3, 4];
+$b = [2, 4, 6];
+$c = array_intersect($a, $b);
+echo count($c);
+"#,
+    );
+    assert_eq!(out, "2");
+}
+
+/// Verifies `array_rand()` returns a valid key/index within the array bounds `[0, 3)`.
+#[test]
+fn test_array_rand() {
+    let out = compile_and_run(
+        r#"<?php
+$a = [10, 20, 30];
+$i = array_rand($a);
+if ($i >= 0 && $i < 3) { echo "ok"; }
+"#,
+    );
+    assert_eq!(out, "ok");
+}
+
+/// Verifies `shuffle()` permutes all elements without losing any; count stays 5, sum stays 15.
+#[test]
+fn test_shuffle() {
+    let out = compile_and_run(
+        r#"<?php
+$a = [1, 2, 3, 4, 5];
+shuffle($a);
+echo count($a);
+echo array_sum($a);
+"#,
+    );
+    assert_eq!(out, "515");
+}
+
+/// Verifies `array_diff_key()` removes entries by key; count of `["a"=>"1","b"=>"2"]` minus key "a" is 1.
+#[test]
+fn test_array_diff_key() {
+    let out = compile_and_run(
+        r#"<?php
+$a = ["a" => "1", "b" => "2"];
+$b = ["a" => "9"];
+$c = array_diff_key($a, $b);
+echo count($c);
+"#,
+    );
+    assert_eq!(out, "1");
+}
+
+/// Regression: verifies borrowed arrays inside `$src` are not freed when `$src` is unset after `array_diff_key()`.
+#[test]
+fn test_gc_array_diff_key_borrowed_array_survives_source_unset() {
+    let out = compile_and_run(
+        r#"<?php
+$src = ["keep" => [1, 2], "drop" => [3, 4]];
+$mask = ["drop" => 1];
+$filtered = array_diff_key($src, $mask);
+unset($src);
+$saved = $filtered["keep"];
+echo $saved[1];
+"#,
+    );
+    assert_eq!(out, "2");
+}
+
+/// Verifies `array_intersect_key()` keeps only entries with matching keys; count of `["a"=>"1","b"=>"2"]` intersecting key "a" is 1.
+#[test]
+fn test_array_intersect_key() {
+    let out = compile_and_run(
+        r#"<?php
+$a = ["a" => "1", "b" => "2"];
+$b = ["a" => "9"];
+$c = array_intersect_key($a, $b);
+echo count($c);
+"#,
+    );
+    assert_eq!(out, "1");
+}
+
+/// Regression: verifies borrowed arrays inside `$src` are not freed when `$src` is unset after `array_intersect_key()`.
+#[test]
+fn test_gc_array_intersect_key_borrowed_array_survives_source_unset() {
+    let out = compile_and_run(
+        r#"<?php
+$src = ["keep" => [5, 6], "drop" => [7, 8]];
+$mask = ["keep" => 1];
+$filtered = array_intersect_key($src, $mask);
+unset($src);
+$saved = $filtered["keep"];
+echo $saved[0] . "|" . $saved[1];
+"#,
+    );
+    assert_eq!(out, "5|6");
+}
+
+/// Verifies a literal `array_intersect()` preserves the first array's sparse keys at compile
+/// time instead of renumbering the surviving values.
+#[test]
+fn test_array_intersect_preserves_sparse_literal_keys() {
+    let out = compile_and_run(
+        r#"<?php
+var_dump(array_intersect(["x" => 1, 5 => "a", 9 => "b", 2], [1, "a", "b", 2]));
+"#,
+    );
+    assert_eq!(
+        out,
+        "array(4) {\n  [\"x\"]=>\n  int(1)\n  [5]=>\n  string(1) \"a\"\n  [9]=>\n  string(1) \"b\"\n  [10]=>\n  int(2)\n}\n"
+    );
+}
+
+/// Verifies dynamic associative `array_intersect()` preserves the first operand's string and
+/// sparse integer keys while comparing every element by PHP's string cast.
+#[test]
+fn test_array_intersect_hash_operands_preserve_first_keys() {
+    let out = compile_and_run(
+        r#"<?php
+$name = $argc > 1 ? "x" : "y";
+$a = ["x" => 1, 5 => "two", "z" => 2.5, "n" => null, "b" => true];
+$a[$name] = "arr";
+$b = ["k1" => "1", "k2" => 2.5, "k3" => "", "k4" => "arr"];
+var_dump(array_intersect($a, $b));
+$empty = [];
+var_dump(array_intersect(["q" => "a"], $empty));
+"#,
+    );
+    assert_eq!(
+        out,
+        "array(5) {\n  [\"x\"]=>\n  int(1)\n  [\"z\"]=>\n  float(2.5)\n  [\"n\"]=>\n  NULL\n  [\"b\"]=>\n  bool(true)\n  [\"y\"]=>\n  string(3) \"arr\"\n}\narray(0) {\n}\n"
+    );
+}
+
+/// Verifies an indexed second operand is converted to hash storage before the associative
+/// intersect walks its values, so the first operand's keys still survive.
+#[test]
+fn test_array_intersect_hash_first_with_indexed_second() {
+    let out = compile_and_run(
+        r#"<?php
+$first = ["a" => "one", 9 => "two"];
+$second = ["two", "three"];
+var_dump(array_intersect($first, $second));
+"#,
+    );
+    assert_eq!(
+        out,
+        "array(1) {\n  [9]=>\n  string(3) \"two\"\n}\n"
+    );
+}
+
+/// Verifies `array_diff()` preserves the first array's sparse integer keys, like PHP.
+#[test]
+fn test_array_diff_preserves_sparse_indexed_keys() {
+    let out = compile_and_run(
+        r#"<?php
+function pick(array<int> $a, array<int> $b): array<int, int> {
+    return array_diff($a, $b);
+}
+var_dump(pick([10, 20, 30], [10]));
+var_dump(array_diff([1.5, "x", 3], ["x"]));
+"#,
+    );
+    assert_eq!(
+        out,
+        "array(2) {\n  [1]=>\n  int(20)\n  [2]=>\n  int(30)\n}\n\
+array(2) {\n  [0]=>\n  float(1.5)\n  [2]=>\n  int(3)\n}\n"
+    );
+}
+
 /// Verifies `array_diff()` and `array_intersect()` take string lists and keep the original key
 /// of every survivor, as PHP does (AIC #245).
 ///
@@ -161,151 +400,4 @@ echo $total, "\n";
     assert!(out.success, "stdout={:?}\nstderr={}", out.stdout, out.stderr);
     assert_eq!(out.stdout, "260\n");
     assert!(out.stderr.contains("HEAP DEBUG: leak summary: clean"), "{}", out.stderr);
-}
-
-/// Verifies typed lists still answer PHP's values through `array_diff`, `array_intersect` and
-/// `array_unique`, and that `array_reverse` and `array_merge`, which share the 8-byte element
-/// gate but never compare, still accept a boxed array.
-#[test]
-fn test_value_comparing_builtins_still_accept_typed_elements() {
-    let out = compile_and_run(
-        r#"<?php
-echo implode(",", array_diff([1, 2, 3], [2])), "|";
-echo implode(",", array_intersect([1, 2, 3], [2, 3])), "|";
-echo implode(",", array_unique([1, 2, 2, 3])), "|";
-$boxed = [1, "b", 3];
-$more = [9, "z"];
-echo implode(",", array_reverse($boxed)), "|";
-echo implode(",", array_merge($boxed, $more));
-"#,
-    );
-    assert_eq!(out, "1,3|2,3|1,2,3|3,b,1|1,b,3,9,z");
-}
-
-/// Verifies `array_unique()` removes duplicate values; count of `[1,2,2,3,3,3]` is 3.
-#[test]
-fn test_array_unique() {
-    let out = compile_and_run(
-        r#"<?php
-$a = [1, 2, 2, 3, 3, 3];
-$b = array_unique($a);
-echo count($b);
-"#,
-    );
-    assert_eq!(out, "3");
-}
-
-/// Verifies `array_diff()` returns values from `$a` not present in `$b`; count of `[1,2,3,4]` vs `[2,4]` is 2.
-#[test]
-fn test_array_diff() {
-    let out = compile_and_run(
-        r#"<?php
-$a = [1, 2, 3, 4];
-$b = [2, 4];
-$c = array_diff($a, $b);
-echo count($c);
-"#,
-    );
-    assert_eq!(out, "2");
-}
-
-/// Verifies `array_intersect()` returns values present in both `$a` and `$b`; count of `[1,2,3,4]` vs `[2,4,6]` is 2.
-#[test]
-fn test_array_intersect() {
-    let out = compile_and_run(
-        r#"<?php
-$a = [1, 2, 3, 4];
-$b = [2, 4, 6];
-$c = array_intersect($a, $b);
-echo count($c);
-"#,
-    );
-    assert_eq!(out, "2");
-}
-
-/// Verifies `array_rand()` returns a valid key/index within the array bounds `[0, 3)`.
-#[test]
-fn test_array_rand() {
-    let out = compile_and_run(
-        r#"<?php
-$a = [10, 20, 30];
-$i = array_rand($a);
-if ($i >= 0 && $i < 3) { echo "ok"; }
-"#,
-    );
-    assert_eq!(out, "ok");
-}
-
-/// Verifies `shuffle()` permutes all elements without losing any; count stays 5, sum stays 15.
-#[test]
-fn test_shuffle() {
-    let out = compile_and_run(
-        r#"<?php
-$a = [1, 2, 3, 4, 5];
-shuffle($a);
-echo count($a);
-echo array_sum($a);
-"#,
-    );
-    assert_eq!(out, "515");
-}
-
-/// Verifies `array_diff_key()` removes entries by key; count of `["a"=>"1","b"=>"2"]` minus key "a" is 1.
-#[test]
-fn test_array_diff_key() {
-    let out = compile_and_run(
-        r#"<?php
-$a = ["a" => "1", "b" => "2"];
-$b = ["a" => "9"];
-$c = array_diff_key($a, $b);
-echo count($c);
-"#,
-    );
-    assert_eq!(out, "1");
-}
-
-/// Regression: verifies borrowed arrays inside `$src` are not freed when `$src` is unset after `array_diff_key()`.
-#[test]
-fn test_gc_array_diff_key_borrowed_array_survives_source_unset() {
-    let out = compile_and_run(
-        r#"<?php
-$src = ["keep" => [1, 2], "drop" => [3, 4]];
-$mask = ["drop" => 1];
-$filtered = array_diff_key($src, $mask);
-unset($src);
-$saved = $filtered["keep"];
-echo $saved[1];
-"#,
-    );
-    assert_eq!(out, "2");
-}
-
-/// Verifies `array_intersect_key()` keeps only entries with matching keys; count of `["a"=>"1","b"=>"2"]` intersecting key "a" is 1.
-#[test]
-fn test_array_intersect_key() {
-    let out = compile_and_run(
-        r#"<?php
-$a = ["a" => "1", "b" => "2"];
-$b = ["a" => "9"];
-$c = array_intersect_key($a, $b);
-echo count($c);
-"#,
-    );
-    assert_eq!(out, "1");
-}
-
-/// Regression: verifies borrowed arrays inside `$src` are not freed when `$src` is unset after `array_intersect_key()`.
-#[test]
-fn test_gc_array_intersect_key_borrowed_array_survives_source_unset() {
-    let out = compile_and_run(
-        r#"<?php
-$src = ["keep" => [5, 6], "drop" => [7, 8]];
-$mask = ["keep" => 1];
-$filtered = array_intersect_key($src, $mask);
-unset($src);
-$saved = $filtered["keep"];
-echo $saved[0] . "|" . $saved[1];
-"#,
-    );
-    assert_eq!(out, "5|6");
 }

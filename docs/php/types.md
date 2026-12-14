@@ -134,6 +134,13 @@ Rules:
 - at runtime these values are lowered to the compiler's boxed tagged representation
 - `?T|U` is not accepted; write `T|U|null` explicitly instead
 - method calls and property access work on object unions — a single object class plus scalars (`A|false`, `A|null`) and unions of two or more distinct object classes (`A|B`, `A|B|false`). The method/property must exist on **every** object member; codegen dispatches on the runtime class id, and a non-object runtime value faults like PHP
+- a local declared `int`, `float`, `string` or `bool` binds every store like a [parameter](#parameter-type-coercion) of that type, its declaration and every later `$x = ...`, and keeps its declared type:
+  - the conversions a parameter takes apply: `float $f = 7;` stores `7.0`, `string $s = 5;` stores `"5"`, `int $n = "42";` stores `42`, `bool $b = 1;` stores `true`; one a parameter refuses at compile time is refused here too (`int $t = 1.5;`, `int $t = "abc";`, `int $t = $someString;` without a cast, `float $f = null;`)
+  - a `mixed` or union value is checked when it is stored: `"42"` converts to `42` and `1.5` to `1` after PHP's precision deprecation, while `"42abc"`, `"abc"`, `null` or an out-of-range float throws `TypeError: Typed local $t expects int` (the message `eval()` raises), leaving the local unchanged
+  - under `declare(strict_types=1)` the store takes the exact type only, plus `int` for `float`
+- integer arithmetic stored into a declared `int` local stays an `int`, and so does `$t++`/`$t--`: when `+`, `-` or `*` overflows, PHP's promoted float binds like an `int` parameter, so a float inside the int range is stored (`PHP_INT_MIN - 1` rounds to `-2^63`, which is `PHP_INT_MIN`) and any other throws `TypeError: Typed local $total expects int`; under `declare(strict_types=1)` every overflow throws
+- `++`/`--` on a declared `string` local binds the result back to `string`: `"9"++` stores `"10"` (under `declare(strict_types=1)` it throws, since the step yields an `int`), `"a"++` stores `"b"`, and the local keeps string storage; a declared `bool` local is left unchanged with PHP 8's warning, like any `bool`
+- nullable and union typed locals (`?int`, `int|string`) keep their existing rules
 
 ### Property type declarations
 
@@ -241,6 +248,7 @@ Aliases: `(integer)`, `(double)`, `(real)`, `(boolean)`.
 | `is_infinite()` | `is_infinite($val): bool`    | Returns true if INF or -INF    |
 | `boolval()`     | `boolval($val): bool`        | Convert to bool                |
 | `floatval()`    | `floatval($val): float`      | Convert to float               |
+| `doubleval()`   | `doubleval($val): float`     | Alias of `floatval()`          |
 | `intval()`      | `intval($value, $base = 10): int` | Converts to integer. `$base` applies only to a string `$value`; base `0` auto-detects `0x`/`0b`/a leading octal zero |
 | `strval()`      | `strval($val): string`       | Convert to string              |
 | `gettype()`     | `gettype($val): string`      | Returns type name              |
@@ -288,6 +296,20 @@ function fallback(?string $raw, ?int $default = null): int {
     return 0;
 }
 ```
+
+A later operand may call a function or a method by name without losing those facts, as long as it does not assign the guarded local or pass it by reference, and the local has no reference alias (`$alias = &$local`, a by-reference closure capture, or an array element such as `[&$local]`):
+
+```php
+function resolve(string $path): string {
+    $resolved = realpath($path);                 // string|false
+    if ($resolved === false || !is_dir($resolved)) {
+        throw new RuntimeException("not a directory");
+    }
+    return $resolved;                            // string
+}
+```
+
+Facts about a property (`$this->path`, `$box->value`) do not survive a call in a later operand, because the call may write the property.
 
 Assignments such as `$options = $options ?? new Options()` and `$options ??= new Options()` establish a non-null local receiver when the default excludes null. This also holds inside a branch after the assignment completes. A nullable default keeps the nullable type when the current value may be null. After a retained non-null coalescing fact, another coalescing assignment keeps that fact and skips its default, even when the default is nullable. The skipped expression is still checked for diagnostics. An `unset` invalidates the fact, including inside a conditional branch.
 
@@ -385,7 +407,7 @@ constrains the *incoming argument*, not the local afterwards, so
 `function format(float $v): string { $v = (string) $v; return $v; }` compiles with the ordinary
 retype warning. The hint still governs the call boundary; only the local's later type is free.
 
-None of this touches a **declared** type: a typed local (`int $x = 1;`) and a class property stay strict in every mode. `--strict-locals` turns the warning shapes back into hard errors; see [Strict locals mode](../compiling/cli-reference.md#strict-locals-mode) for the flag and for which names are eligible.
+None of this touches a **declared** type: a typed local (`int $x = 1;`) and a class property never change type in any mode; a store into one is converted to the declared type or refused (see [Typed local declarations](#typed-local-declarations)). `--strict-locals` turns the warning shapes back into hard errors; see [Strict locals mode](../compiling/cli-reference.md#strict-locals-mode) for the flag and for which names are eligible.
 
 ### Parameter type coercion
 
@@ -425,7 +447,7 @@ Add the explicit cast the call site means — `takesInt((int) $f)`, `takesFloat(
 - **Pass-by-reference parameters** (`function f(string &$s)`) stay strict. PHP converts the caller's variable in place and writes the converted value back; elephc would have to pass a converted temporary, silently dropping the callee's writes, so the call is rejected instead.
 - **Builtin functions** keep their own per-builtin argument rules.
 - **Classes injected by the compiler** (SPL, `Exception`, reflection) stay strict, because several of their members are lowered by dedicated emitters rather than the shared argument path.
-- **Nullable and union parameters** (`?string $s`, `int|string $v`) stay strict; only a plain declared scalar type binds coercively.
+- **Union parameters with a non-scalar member** (`array|string|null`) stay strict; coercing an `int` into the `string` member would accept a call PHP rejects. A union made only of scalar members (`?string $s`, `int|string $v`, `string|false`) binds coercively: the value already matching a member is never converted, otherwise PHP's preference order (int, float, string, bool) picks the member.
 
 #### Runtime-typed arguments
 
@@ -470,6 +492,26 @@ A `static` return is checked against the called class, as in PHP. Named argument
 **Differences from PHP.** A `Closure` is rejected at a bare `object` return or parameter, and at an `object` or `?object` property, because elephc stores closures apart from class instances. A `?object` return or parameter keeps it.
 
 **Not covered yet.** A `callable` boundary still rejects a `mixed` value at compile time. A call through a dynamic method name (`$obj->$name($m)`) does not check its arguments. A union that mixes classes with scalar types (`Timer|int`) keeps the static rules.
+
+### Array-typed parameters
+
+A `mixed` value can also reach a by-value parameter declared `array`, `?array`, or a union of `array` with classes (`array|Foo`, `array|Foo|null`) of a user function, method, static method or constructor. Decoded JSON, array element reads and untyped constructor parameters produce such values. The call checks at run time that the value is an array (or another declared member):
+
+```php
+function total(array $xs): int { return count($xs); }
+function relay(mixed $v): int { return total($v); }
+
+echo relay([1, 2, 3]);   // 3
+relay("three");          // TypeError
+```
+
+Anything else throws PHP's `total(): Argument #1 ($xs) must be of type array, string given, called in … on line N`. Named and unpacked arguments are checked the same way, in declaration order after every argument was evaluated, and the callee receives its own copy-on-write view of the array.
+
+A method of a class the compiler provides (`Exception`, SPL, reflection) accepts a `mixed` argument at a nullable or union class parameter such as `?Throwable $previous`, and at an `array` parameter such as the one of `new ArrayIterator($mixed)`. An untyped constructor parameter, which is `mixed` whether or not it has a default, can therefore be forwarded with `parent::__construct(...)` to a typed parent, user-declared or built in. As in PHP, the `TypeError` of such an internal method has no `called in …` suffix.
+
+**Differences from PHP.** `ArrayIterator` and `ArrayObject` refuse an object with that `TypeError`, where PHP wraps the object's properties (deprecated since PHP 8.5).
+
+**Not covered yet.** A `mixed` value is still rejected at compile time at an `array` return, at a variadic `array ...$xs` parameter, at an `array` parameter of a closure invoked through a `callable` value, at the parameters of an interface method, and at a non-nullable class parameter of a compiler-provided class (`$storage->attach($mixed)`). It is also rejected at the `array` parameter of a method that a subclass overrides when PHP selects the method at run time (`$object->m($mixed)`, `static::m($mixed)`): the check would read the declared signature, while the override may accept more. `parent::m()`, `self::m()` and `ClassName::m()` name the method that runs and are checked. Narrow the value first (`is_array($v)`, `instanceof`) or assign it to a typed local.
 
 ### Strict types
 
@@ -526,7 +568,7 @@ echo coerceHere(true);      // compile error — this call lives in a strict fil
 - **Builtin function arguments** keep their own per-builtin rules; the directive does not tighten them. PHP throws `TypeError` for `strlen(42)` under `strict_types=1` while elephc still applies each builtin's own argument checking.
 - **Typed property assignments and typed constants** are unaffected; PHP also applies `strict_types` to those. Declared scalar return types follow it for runtime-typed values (see [Runtime-typed return values](#runtime-typed-return-values)).
 - **Variadic parameters of an inline closure literal** (`function (int ...$xs) {}`) are not checked against the declared parameter type, in strict or coercive mode.
-- **Values whose type is only known at run time** (`mixed` and merged-union values) are checked when the call runs, not at compile time. Bound to a declared non-nullable `int`, `float`, `string` or `bool` parameter, the value must hold the exact scalar (or an `int` for `float`), otherwise the call throws PHP's `f(): Argument #N ($name) must be of type T, U given, called in … on line …`; see [Runtime-typed arguments](#runtime-typed-arguments). An **object union** in the exact shape `Class|false` or `Class|null` passed to a `Class` parameter of a user-declared method or constructor is accepted with a runtime `instanceof` guard that throws `TypeError` for the other alternative. A `mixed` or `object|null` value at a class-typed parameter is checked the same way; see [Class-typed boundaries](#class-typed-boundaries).
+- **Values whose type is only known at run time** (`mixed` and merged-union values) are checked when the call runs, not at compile time. Bound to a declared non-nullable `int`, `float`, `string` or `bool` parameter, the value must hold the exact scalar (or an `int` for `float`), otherwise the call throws PHP's `f(): Argument #N ($name) must be of type T, U given, called in … on line …`; see [Runtime-typed arguments](#runtime-typed-arguments). An **object union** in the exact shape `Class|false` or `Class|null` passed to a `Class` parameter of a user-declared method or constructor is accepted with a runtime `instanceof` guard that throws `TypeError` for the other alternative. A `mixed` or `object|null` value at a class-typed parameter is checked the same way; see [Class-typed boundaries](#class-typed-boundaries). A `mixed` value at an `array` parameter is checked at run time too; see [Array-typed parameters](#array-typed-parameters).
 
 ### Callable strings
 
@@ -561,7 +603,7 @@ Because elephc maps the `Closure` type hint onto its callable descriptor type, a
 - `+=`, `.=` and `++`/`--` refuse to create an array inside a null typed property whose declaration excludes arrays, raising a `TypeError` before mutation. PHP 8.5 can instead leave an array in a field declared as `?ArrayObject`, `?string` or another incompatible type. Elephc preserves the declared type so later typed reads remain safe. The same guard applies to supported dimension-write syntax in opaque `eval()`. Initialize the object first or declare an array-bearing type, such as `ArrayObject|array|null`.
 
 - A guarded `++` or `--` on an incoming `?int &$value` reference raises a runtime storage error on integer overflow, where PHP promotes the value to float. Use `mixed &$value` when the reference must support float promotion.
-- A `$GLOBALS` read is a snapshot of the initialized globals. At the top level it covers every initialized top-level variable; inside a function it covers the `global $name` aliases and superglobals spelled in that body. Writing through the snapshot (for example `$GLOBALS["x"] = 1`) does not update the corresponding top-level variable, where PHP's `$GLOBALS` is the live symbol table.
+- A `$GLOBALS` read projects only the globals defined at that point. A literal `$GLOBALS["name"]` write updates the shared program storage from any scope, `unset($GLOBALS["name"])` removes the binding, and `global $name` creates it. A direct read of a never-defined name emits PHP's `Undefined global variable` warning. A fully dynamic key (`$GLOBALS[$name]`) is rejected at compile time. Nested element writes, appends, compound assignments and `unset()` through a literal key (`$GLOBALS["a"][0] = ...`) update the global array in place.
 - `$argv[0]` returns the compiled binary path, not the `.php` file path.
 - Dynamic property names accept statically typed strings, integers, and `mixed` values. A statically typed `Stringable` object is still rejected rather than converted through `__toString()` as PHP does.
 - A runtime-name property lookup that misses declared object slots can return `null` without PHP's `Undefined property` warning. This separate diagnostic gap also applies when a later write correctly throws an `Error` for that null result.
@@ -579,7 +621,12 @@ Because elephc maps the `Closure` type hint onto its callable descriptor type, a
 - A `mixed` or union bound passed to `random_int()`, `mt_rand()` or `rand()` is coerced like `(int)`: an int passes through, a float truncates, a numeric string parses. A non-numeric string becomes `0`, where PHP throws a `TypeError` for the `int` parameter.
 - A `SplDoublyLinkedList`, `SplStack` or `SplQueue` offset of `null` reads as index `0`, as in PHP, but without PHP's `Passing null to parameter #1 ($index) of type int is deprecated`. `SplFixedArray` offsets follow PHP for an int, bool, float (with PHP's `Implicit conversion from float … to int loses precision` deprecation) or canonical integer string (`"1"`), and any other offset raises `Cannot access offset of type <type> on SplFixedArray` — including a resource offset, where PHP instead warns `Resource ID#N used as offset, casting to integer (N)` and indexes by the handle.
 - Invoking an object (`$this(...)`, `($this)(...)`, `$obj(...)`) is checked against the static class: the class must declare or inherit `__invoke`. An abstract parent calling `$this()` when only a subclass defines `__invoke` is refused at compile time, where PHP resolves the method at run time.
+
+- A call to an instance method the static class does not declare is accepted on a concrete non-final class (and when a descendant provides it or intercepts it with `__call()`), because PHP resolves the method on the runtime class and raises `Error` only when the call executes. A typo on such a class therefore compiles; a `final` class keeps the compile-time `Undefined method` diagnostic, which also rejects unsupported test assertions early.
+
+- A runtime- or union-typed (`mixed`) value bound to a scalar-union parameter is checked member by member: a container, or a `null` no member accepts, throws PHP's `TypeError`. A scalar that only another member would accept is passed without conversion, so `function g(int|string $v)` called with a `mixed` holding `true` keeps the boolean where PHP passes `int(1)`, and one holding `1.5` keeps the float where PHP passes `int(1)` with its `Deprecated:` notice. A statically typed scalar argument follows the coercive table above, including its compile-time rejections.
 - `usort()` callbacks that do not define a consistent order always terminate and keep every element, but the resulting order can differ from PHP's. `sort()` and `rsort()` over raw float and boxed scalar arrays follow PHP's comparison schedule, including `NAN` placement.
+- A `uksort()` comparator that calls `Fiber::suspend()` runs every comparison the sort needs once its fiber resumes. In one interleaving PHP 8.5 behaves differently: when two fibers each run a `uksort()` over a hash with integer and string keys, their comparators suspend, main resumes them in turn, and fiber A's comparator throws on its second call, PHP finishes A's sort after one comparison and reports `A sorted 4,7,q,r`. elephc runs A's second comparison, so the exception reaches A's `catch`, while fiber B still completes its sort.
 - Variable variables (`$$name`, `${$expr}`) are not supported yet. Native AOT
   locals use fixed compile-time stack slots; supporting a runtime-computed name
   will require routing the access through Magician's materialized named scope
@@ -616,13 +663,15 @@ Because elephc maps the `Closure` type hint onto its callable descriptor type, a
 - Reference aliases to array elements (`$b =& $a[0]`) are limited to **indexed arrays with integer indices**; associative arrays (`$b =& $a['key']`) are rejected at compile time. Referencing an out-of-range index binds the alias to a null cell instead of creating the element (PHP autovivifies it as `null`), and the alias points into the array's storage, so it is only valid while the array is alive and not reallocated by growth.
 - Reference *elements* inside array literals (`$r = [&$a, &$b];`, `['k' => &$a]`, `array(&$a)`) share a managed reference cell with the source variable, so `$r[0] = 9` writes through to `$a`; see [Arrays](./arrays.md#reference-elements-in-array-literals). Only variables can be referenced. A typed by-reference variable cannot back an entry because a caller may pass a borrowed raw frame word, so the compiler reports `A typed by-reference variable cannot back an array reference element`; use an untyped (`mixed`) reference for that element. A bare reference after a spread is rejected until its runtime key can be promoted.
 
-- Reference assignment to a plain local array element (`$array[$key] = &$value`) replaces that entry's storage with the source variable's reference cell; an entry that already held a reference is detached without writing through it. Properties, static properties, property array elements, nested array elements, temporary array bases, `$GLOBALS` elements, and appends (`$object->value = &$value;`, `$array[0][0] = &$value;`, `$GLOBALS["k"] = &$value;`, `$arr[] = &$v;`) are rejected at compile time; alias the property with `$value =& $object->property` or bind the source to a local variable first.
+- Reference assignment to a plain local array element (`$array[$key] = &$value`) replaces that entry's storage with the source variable's reference cell; an entry that already held a reference is detached without writing through it. A declared object property (`$object->value = &$value`) is supported and replaces an existing reference binding; the source must be a plain local. A static property (`Class::$property = &$value`) is supported only while that property has no prior reference alias; a later rebinding is refused instead of writing through the old cell. `$GLOBALS` elements, property array elements, nested array elements, temporary array bases, and appends (`$GLOBALS["k"] = &$value;`, `$array[0][0] = &$value;`, `$arr[] = &$v;`) are rejected at compile time; use the source direction (`$value =& $object->property`) or bind the source to a local variable first.
 - `parse_str()` replaces an ordinary local with the parsed array, including an initialized scalar, string, object, `null`, or unset variable. A concrete scalar cell shared with a closure capture (`use (&$out)`) or a `=&` alias is rejected at compile time because those aliases keep the original typed read; initialize the shared variable as an array or `mixed` instead.
 - Sorting a hash that mixes an object without a comparison adapter and a scalar orders the object last and omits PHP's `Object of class … could not be converted to int` notice.
 - An uncaught exception raised inside the filter prelude lists its `__elephc_filter_*` helper frames (with synthetic line numbers) before the user frame; the exception class and message match PHP.
+- The same holds for the [FTP](ftp.md) prelude: the stack trace of an exception raised by an `ftp_*` function lists `__elephc_ftp_*` helper frames before the frame of the function the program called; the exception class, message, file and line match PHP.
+- The same holds for the [readline](readline.md) prelude: an exception raised by a `readline*` function, or rethrown from a completion or line handler, lists `__elephc_readline_*` helper frames.
 - `goto` follows PHP, with a few shapes refused at compile time: a jump into a `catch` block from outside that block, a jump from one `case` of a `switch` to a label in another `case` of the same `switch`, a jump from one braced `namespace` block to another, and a jump that skips or repeats a `namespace`, `use` or top-level `const` declaration. Inside `eval()` an invalid jump (an undefined or duplicate label, a jump into a loop, a `switch` or a `finally` block, or out of a `finally` block) is refused with the generic `Parse error: eval() fragment is invalid` where PHP names the rule. See [Control Structures](./control-structures.md#goto).
 - A local bound by reference to another local (`$y = &$x;`) keeps the representation it had when the reference was taken, even across a plain assignment: `$x = null; $y = &$x; $x = "s";` reads `$x` back as `NULL`, and `$x = 0; $y = &$x; if ($c) { $x = null; }` reads the `null` path back as `int(9223372036854775806)`. Captures by reference (`function () use (&$x)`) are not affected.
-- `++` / `--` on a `string` follows PHP exactly, including the perl-style alphanumeric carry (`"az"++` is `"ba"`, `"Zz"++` is `"AAa"`) and the numeric-string retype (`"9"++` is `int(10)`, `"3.5"++` is `float(4.5)`). Because the operator can change the value's type, a `string` local that is a `++`/`--` target is given boxed `mixed` frame storage for its whole lifetime, so its runtime type follows the value rather than the declaration. The one divergence: PHP raises `E_DEPRECATED` for `++` on a non-alphanumeric string and for `--` on a non-numeric string, and elephc has no runtime deprecation channel, so it produces the same value without the notice. `++` / `--` on an array, ordinary object, buffer, or pointer local is still rejected at compile time.
+- `++` / `--` on a `string` follows PHP exactly, including the perl-style alphanumeric carry (`"az"++` is `"ba"`, `"Zz"++` is `"AAa"`) and the numeric-string retype (`"9"++` is `int(10)`, `"3.5"++` is `float(4.5)`). Because the operator can change the value's type, a `string` local that is a `++`/`--` target is given boxed `mixed` frame storage for its whole lifetime, so its runtime type follows the value rather than the declaration; a local declared `string` instead binds the result back to `string`. The one divergence: PHP raises `E_DEPRECATED` for `++` on a non-alphanumeric string and for `--` on a non-numeric string, and elephc has no runtime deprecation channel, so it produces the same value without the notice. `++` / `--` on an array, ordinary object, buffer, or pointer local is still rejected at compile time.
 - String offset writes (`$s[$i] = $v`) follow PHP for string variables, with these gaps (see [Strings](./strings.md#writing-to-a-string-offset)): a write through a property (`$o->s[0] = "x"`, `C::$s[0] = "x"`) is rejected at compile time; the offset must be an integer, a float, or a numeric string literal (PHP also accepts `bool`, `null`, and runtime strings, warning or throwing at run time); compound assignment, `++`/`--`, `$s[] = $v`, which always throw `Error` in PHP, are compile errors instead; and when a warning handler replaces the variable in the middle of the write, PHP abandons the write and the expression is `null`: elephc abandons it too for a string held in `mixed` or `global` storage, but the expression still evaluates to the byte, and a plain `string` local (reachable from a handler only as a `static` or a by-reference parameter) keeps the written string instead of the handler's value. Boxed and nested string writes share runtime offset conversion, including warnings for leading-numeric strings and scalar casts; nested writes retain their existing catchable errors.
 - `print_r($value, true)` grows its capture buffer as needed and returns the complete rendered string, including output larger than 64 KiB.
 - `json_encode()` of an instance of a declared class (not `stdClass`) encodes its declared public properties only: dynamic properties added to an `#[\AllowDynamicProperties]` class, or created by a PHP 8.5 undeclared write (including a runtime-named write), are not included. `var_dump()`, `print_r()` and `var_export()` do list them, after the declared properties and in insertion order, exactly like PHP.
@@ -700,6 +749,40 @@ Because elephc maps the `Closure` type hint onto its callable descriptor type, a
   PHP accepts it as `(A&B)|null`; and code compiled from `eval()` is widened, but its deprecation
   is not reported. `#[Export]` functions are not widened either: `--emit phpext` asks for an
   explicit `?T` there.
+
+- CSV builtins (`str_getcsv()`, `fgetcsv()`, `fputcsv()`) differ from PHP 8.5 in compiled
+  code in these ways. A blank record parses to `[""]`, where PHP returns `[null]`: rows are
+  typed `array<string>`. `fputcsv()` accepts only arrays of strings; an array of ints, floats or
+  mixed values is refused at compile time. `fputcsv()` on a read-only stream returns the byte
+  count instead of `false`, like `fwrite()`. A spread of a run-time array
+  (`str_getcsv(...$args)`) never raises the `$escape` deprecation, because the omitted
+  arguments are only known at run time; literal spreads and named calls do. `fgetcsv()`'s
+  `$length` is refused at compile time only for an array or a non-numeric string literal; any
+  other non-integer value is converted at run time. The
+  `SplFileObject` CSV methods (`fgetcsv()`, `fputcsv()`, `setCsvControl()`) never raise PHP's
+  `$escape` deprecation, and a `READ_CSV` iteration parses each line on its own, so a quoted
+  field spanning lines is not joined. A `READ_CSV` iteration also stops before PHP's trailing
+  `[null]` row for the empty line after the last newline, and `fgetcsv()` called after
+  `current()` in `READ_CSV` mode returns the current line again instead of the next one.
+  `SplTempFileObject::fgetcsv()` and `fputcsv()` throw a `TypeError`. Parsing is byte-wise (the C locale): multibyte separators and locale-dependent
+  `mblen()` behaviour are not modelled. Opaque `eval()` returns `[null]`, accepts any array in
+  `fputcsv()`, reports its CSV `ValueError`s with `getLine()` `0`, and prints the `$escape`
+  deprecation without the caller's file and line.
+
+- `html_entity_decode()` decodes only `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#039;` in compiled
+  code; other named entities (`&eacute;`) and numeric references (`&#39;`, `&#60;`, `&#x3C;`)
+  stay encoded. The exception is a literal string whose entities are all numeric references,
+  decoded at compile time when `$flags` is omitted or the constant `ENT_NOQUOTES`, `ENT_COMPAT`,
+  `ENT_QUOTES` or `ENT_QUOTES | ENT_SUBSTITUTE`, and `$encoding` is omitted, `"UTF-8"` or
+  `"UTF8"`; the quote flags still apply, so `ENT_NOQUOTES` keeps `&#34;` and `&#39;` encoded and
+  `ENT_COMPAT` keeps `&#39;`. `$encoding` must be `null` or a literal `"UTF-8"`, `"UTF8"` or `"CP65001"`. The
+  `ENT_HTML5`, `ENT_XML1` and `ENT_XHTML` doctype flags are a compile error in a constant
+  `$flags` and throw an `Error` at run time in a variable one.
+
+- `stream_filter_append()` and `stream_filter_prepend()` return `false` on a user-wrapper or
+  `phar://` stream and attach nothing, where PHP applies the filter. These streams have no
+  per-descriptor filter entry yet; returning `false` replaces an earlier success that dropped
+  the filter.
 
 ### Filesystem functions not implemented
 

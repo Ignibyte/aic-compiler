@@ -13,9 +13,8 @@
 //! - Expected output is PHP's own. The test process raises its soft
 //!   `RLIMIT_NOFILE` (inherited by the compiled program) and skips when the hard
 //!   limit is too low to open the handles.
-//! - `_eof_flags` has more slots (`EOF_FLAG_SLOTS`, 1 << 20) than the other tables
-//!   (`FD_TABLE_SLOTS`, 65536); one fixture reads a stream past 65536 to its end,
-//!   and a runtime-assembly check pins the table size and the feof bound.
+//! - One fixture reads a stream on a descriptor past 65536 to its end, so the
+//!   growable tables are exercised beyond any fixed bound.
 
 use crate::support::*;
 
@@ -154,39 +153,6 @@ echo trim(fread($p, 100)), "|", pclose($p), "\n";"#,
         out,
         "SHOUT quiet|high descriptor deflate payload|fd_tables_g_a.txt,fd_tables_g_b.txt|piped|0\n"
     );
-}
-
-/// Verifies `_eof_flags` is sized for 1 << 20 descriptors (Linux's default
-/// `fs.nr_open`) and that the host runtime's `__rt_feof` bounds the lookup by that
-/// count rather than by the 65536 slots of the other per-fd tables.
-#[test]
-fn test_fd_tables_eof_flags_cover_every_default_openable_descriptor() {
-    let dir = std::env::temp_dir().join(format!(
-        "elephc_fd_tables_eof_asm_{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (_, runtime_asm, _) = compile_source_to_asm_with_options(
-        "<?php\n$f = fopen(\"php://memory\", \"r\");\necho feof($f) ? \"eof\" : \"open\";\n",
-        &dir,
-        8_388_608,
-        false,
-        false,
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(
-        runtime_asm.contains(".comm _eof_flags, 1048576,"),
-        "_eof_flags is not sized for 1 << 20 descriptors"
-    );
-    let start = runtime_asm.find("rt_feof:").expect("__rt_feof in the runtime");
-    let feof = &runtime_asm[start..];
-    let feof = &feof[..feof.find("rt_feof_no_slot").expect("feof no-slot path")];
-    let bound = if cfg!(target_arch = "x86_64") {
-        "cmp rdi, 1048576"
-    } else {
-        "cmp x0, #256, lsl #12"
-    };
-    assert!(feof.contains(bound), "__rt_feof does not compare against 1 << 20:\n{feof}");
 }
 
 /// Verifies `feof()` turns true on a stream whose descriptor is past 65536, the

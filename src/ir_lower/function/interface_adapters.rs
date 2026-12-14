@@ -123,15 +123,17 @@ pub(super) fn lower_interface_adapter(
         &Default::default(), // synthesized calls have no written generic arguments
         &Default::default(), // loop storage types
         &Default::default(), // string increment/decrement locals
+        &Default::default(), // typed scalar local stores
         &Default::default(), // killed binding sites
         &Default::default(), // detached reference sites
         &Default::default(), // retyped binding sites
         &Default::default(), // mixed storage store sites
         &Default::default(), // sparse key write sites
+        &Default::default(), // key-sort promotion sites
         &Default::default(), // promotable arrays
         name.to_string(), &module.global_constants,
         Some(owner.to_string()), return_type, signature.declared_return,
-        &signature.params, None, false, Default::default(), None,
+        &signature.params, None, false, Default::default(), Default::default(), None,
         module.source_path.clone(), None, module.web,
     );
     debug_assert!(closures.is_empty(), "interface defaults must not create closures");

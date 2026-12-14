@@ -696,6 +696,47 @@ pub(crate) fn lower_time(
     store_if_result(ctx, inst)
 }
 
+/// The warning php-src raises from `dl()` when `enable_dl` is off.
+const DL_DISABLED_WARNING: &str = "Warning: dl(): Dynamically loaded extensions aren't enabled\n";
+
+/// Lowers `dl($extension_filename)`: a compiled program has no extension to load, so it
+/// answers as php-src does with `enable_dl` off, a warning and `false`. The argument is
+/// already evaluated; its value is not consulted.
+pub(crate) fn lower_dl(ctx: &mut FunctionContext<'_>, inst: &Instruction) -> Result<()> {
+    super::ensure_arg_count(inst, "dl", 1)?;
+    let (label, len) = ctx.data.add_string(DL_DISABLED_WARNING.as_bytes());
+    let (pointer, length) = match ctx.emitter.target.arch {
+        Arch::AArch64 => ("x1", "x2"),
+        Arch::X86_64 => ("rdi", "rsi"),
+    };
+    abi::emit_symbol_address(ctx.emitter, pointer, &label);
+    abi::emit_load_int_immediate(ctx.emitter, length, len as i64);
+    abi::emit_call_label(ctx.emitter, "__rt_diag_warning");
+    let result = abi::int_result_reg(ctx.emitter);
+    abi::emit_load_int_immediate(ctx.emitter, result, 0);
+    store_if_result(ctx, inst)
+}
+
+/// Lowers `error_get_last()` onto `__rt_error_get_last`, which returns a fresh `Mixed` cell.
+pub(crate) fn lower_error_get_last(
+    ctx: &mut FunctionContext<'_>,
+    inst: &Instruction,
+) -> Result<()> {
+    super::ensure_arg_count(inst, "error_get_last", 0)?;
+    abi::emit_call_label(ctx.emitter, "__rt_error_get_last");
+    store_if_result(ctx, inst)
+}
+
+/// Lowers `error_clear_last()` onto `__rt_error_clear_last`, which frees the recorded error.
+pub(crate) fn lower_error_clear_last(
+    ctx: &mut FunctionContext<'_>,
+    inst: &Instruction,
+) -> Result<()> {
+    super::ensure_arg_count(inst, "error_clear_last", 0)?;
+    abi::emit_call_label(ctx.emitter, "__rt_error_clear_last");
+    store_if_result(ctx, inst)
+}
+
 /// Lowers `getmypid()` through the target's C library `getpid()`.
 ///
 /// `getpid()` returns a 32-bit `pid_t`, and neither ABI defines the upper half of the 64-bit
@@ -995,8 +1036,9 @@ pub(super) fn lower_exit(ctx: &mut FunctionContext<'_>, inst: &Instruction) -> R
     ensure_arg_count_between(inst, "exit", 0, 1)?;
     let Some(status) = inst.operands.first().copied() else {
         if ctx.shared.instrument.is_on() {
-            // Shutdown output handlers are PHP calls and must finish inside the
-            // still-open exact stack before the termination hook closes it.
+            // Shutdown functions and output handlers are PHP calls and must finish
+            // inside the still-open exact stack before the termination hook closes it.
+            abi::emit_shutdown_functions_call(ctx.emitter, false);
             abi::emit_call_label(ctx.emitter, "__rt_ob_flush_all");
             crate::codegen::frame::emit_instr_terminate(ctx);
         }
@@ -1281,6 +1323,7 @@ fn emit_dynamic_exit(ctx: &mut FunctionContext<'_>) {
     match (ctx.emitter.target.platform, ctx.emitter.target.arch) {
         (Platform::MacOS, Arch::AArch64) | (Platform::Linux, Arch::AArch64) => {
             ctx.emitter.instruction("mov x19, x0");                             // stash the exit code in a callee-saved register (this path never returns)
+            abi::emit_shutdown_functions_call(ctx.emitter, false);
             ctx.emitter.instruction("bl __rt_ob_flush_all");                    // drain still-active output buffers to stdout before terminating
             if ctx.emitter.exit_hook.is_some() {
                 ctx.emitter.instruction("mov x0, x19");                         // the exit hook is told the exit status
@@ -1293,6 +1336,7 @@ fn emit_dynamic_exit(ctx: &mut FunctionContext<'_>) {
         (Platform::Linux, Arch::X86_64) => {
             ctx.emitter.instruction("mov rbx, rax");                            // stash the exit code in a callee-saved register (this path never returns)
             ctx.emitter.instruction("and rsp, -16");                            // realign the stack for the flush call (this path never returns)
+            abi::emit_shutdown_functions_call(ctx.emitter, false);
             ctx.emitter.instruction("call __rt_ob_flush_all");                  // drain still-active output buffers to stdout before terminating
             if ctx.emitter.exit_hook.is_some() {
                 ctx.emitter.instruction("mov rdi, rbx");                        // the exit hook is told the exit status

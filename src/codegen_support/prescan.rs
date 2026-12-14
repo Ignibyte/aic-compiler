@@ -85,6 +85,10 @@ pub(crate) fn collect_constants(
             ),
         ),
         ("DIRECTORY_SEPARATOR", str_const(std::path::MAIN_SEPARATOR.to_string())),
+        ("MSG_EAGAIN", int_const(if target_platform == Platform::MacOS { 35 } else { 11 })),
+        ("MSG_ENOMSG", int_const(if target_platform == Platform::MacOS { 91 } else { 42 })),
+        // C `char` is unsigned only on Linux AArch64; Apple's arm64 ABI keeps it signed.
+        ("CHAR_MAX", int_const(if target_platform == Platform::Linux && target.arch == crate::codegen_support::platform::Arch::AArch64 { 255 } else { 127 })),
         ("FNM_NOESCAPE", int_const(fnm_noescape)),
         ("FNM_PATHNAME", int_const(fnm_pathname)),
         ("CODESET", int_const(match target_platform { Platform::MacOS => 0, Platform::Linux => 14, Platform::Windows => panic!("Windows target is not yet supported (see issue #379)") })),
@@ -115,7 +119,91 @@ pub(crate) fn collect_constants(
         );
     }
     collect_constant_decls(program, &mut constants);
+    fold_const_ref_values(&mut constants);
     constants
+}
+
+/// Replaces `ConstRef` leaves in constant value expressions with the literal they name.
+///
+/// A user constant may alias another constant — `use const NAN as PHP_NAN; const NAN =
+/// PHP_NAN;` — and the alias survives name resolution as a `ConstRef`. Consumers that
+/// materialize a constant's value expression directly (`get_defined_constants()`,
+/// `defined()`, `constant()`) only understand literals, so an unresolved alias there was a
+/// hard codegen error even though the declaration is legal PHP.
+///
+/// Folding happens after every declaration is registered, so aliases resolve regardless of
+/// declaration order. A reference cycle (`const A = B; const B = A;`) leaves the leaf in
+/// place, which keeps the previous (diagnostic) behaviour instead of looping.
+fn fold_const_ref_values(constants: &mut HashMap<String, (ExprKind, PhpType)>) {
+    let snapshot = constants.clone();
+    let folded = constants
+        .iter()
+        .filter_map(|(name, (value, _))| {
+            let mut visiting = vec![name.clone()];
+            let resolved = fold_constant_refs(value, &snapshot, &mut visiting);
+            (resolved != *value).then(|| (name.clone(), resolved))
+        })
+        .collect::<Vec<_>>();
+    for (name, value) in folded {
+        let ty = constant_expr_type(&value);
+        constants.insert(name, (value, ty));
+    }
+}
+
+/// Recursively resolves `ConstRef` leaves, including inside negations and array literals.
+fn fold_constant_refs(
+    value: &ExprKind,
+    table: &HashMap<String, (ExprKind, PhpType)>,
+    visiting: &mut Vec<String>,
+) -> ExprKind {
+    match value {
+        ExprKind::ConstRef(name) => {
+            let key = name.as_str().to_string();
+            // `PHP_BINARY` must stay a REFERENCE: its metadata slot is a compile-time
+            // placeholder that the runtime materializer replaces at every observable fetch,
+            // so folding it here would freeze an alias such as `const P = PHP_BINARY;` to
+            // the placeholder instead of the running program's path.
+            if elephc_builtin_contract::canonical_constant_name(name.as_str()) == "PHP_BINARY" {
+                return value.clone();
+            }
+            if visiting.iter().any(|seen| seen == &key) {
+                return value.clone();
+            }
+            let Some((target, _)) = table.get(&key) else {
+                return value.clone();
+            };
+            visiting.push(key);
+            let resolved = fold_constant_refs(target, table, visiting);
+            visiting.pop();
+            resolved
+        }
+        ExprKind::Negate(inner) => {
+            ExprKind::Negate(Box::new(Expr::new(
+                fold_constant_refs(&inner.kind, table, visiting),
+                inner.span,
+            )))
+        }
+        ExprKind::ArrayLiteral(items) => ExprKind::ArrayLiteral(
+            items
+                .iter()
+                .map(|item| {
+                    Expr::new(fold_constant_refs(&item.kind, table, visiting), item.span)
+                })
+                .collect(),
+        ),
+        ExprKind::ArrayLiteralAssoc(items) => ExprKind::ArrayLiteralAssoc(
+            items
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        Expr::new(fold_constant_refs(&key.kind, table, visiting), key.span),
+                        Expr::new(fold_constant_refs(&value.kind, table, visiting), value.span),
+                    )
+                })
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
 }
 
 /// Recursively scans statements for user-defined constant declarations.
@@ -245,6 +333,24 @@ mod tests {
         assert_eq!(int_constant(&linux, "FNM_PATHNAME"), 1);
         assert_eq!(int_constant(&linux, "FNM_PERIOD"), 4);
         assert_eq!(int_constant(&linux, "FNM_CASEFOLD"), 16);
+    }
+
+    /// Verifies `CHAR_MAX` and `STREAM_PF_INET6` follow the target's C ABI and socket headers.
+    #[test]
+    fn test_char_max_and_inet6_family_follow_target() {
+        use crate::codegen_support::platform::Arch;
+
+        let mac = collect_constants(&vec![], Target::new(Platform::MacOS, Arch::AArch64));
+        assert_eq!(int_constant(&mac, "CHAR_MAX"), 127);
+        assert_eq!(int_constant(&mac, "STREAM_PF_INET6"), 30);
+
+        let linux_arm = collect_constants(&vec![], Target::new(Platform::Linux, Arch::AArch64));
+        assert_eq!(int_constant(&linux_arm, "CHAR_MAX"), 255);
+        assert_eq!(int_constant(&linux_arm, "STREAM_PF_INET6"), 10);
+
+        let linux_x86 = collect_constants(&vec![], Target::new(Platform::Linux, Arch::X86_64));
+        assert_eq!(int_constant(&linux_x86, "CHAR_MAX"), 127);
+        assert_eq!(int_constant(&linux_x86, "STREAM_PF_INET6"), 10);
     }
 
     /// Verifies the prescanned `E_ALL` literal follows the selected PHP profile.

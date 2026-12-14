@@ -856,9 +856,15 @@ pub fn parse_switch(
         expect_token(tokens, pos, &Token::LBrace, "Expected '{' after switch")?;
     }
     // PHP's grammar allows one `;` before the first case (`switch ($x): ;`, `switch ($x) { ;`),
-    // which is what `<?php switch ($x): ?>` lowers to once the close tag becomes `;`.
+    // and a close tag is that `;`: `<?php switch ($x): ?>` then `<?php case 1: ?>` reads as the
+    // close tag's empty marker and the re-entry tag. Inline HTML with text stays an error.
     if tokens[*pos].0 == Token::Semicolon {
         *pos += 1;
+    } else if matches!(&tokens[*pos].0, Token::InlineHtml(text) if text.is_empty()) {
+        *pos += 1;
+        if tokens.get(*pos).is_some_and(|(token, _)| *token == Token::OpenTag) {
+            *pos += 1;
+        }
     }
     // The case list ends at `}` in the brace form and at `endswitch` in the alternative form.
     let close = if alternative {

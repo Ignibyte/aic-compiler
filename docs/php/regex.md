@@ -143,7 +143,11 @@ is the full match, and `$matches[1]` onward contain compiled numbered capture
 groups. Unmatched interior captures are empty strings; trailing unmatched groups
 are omitted. A search that does not match replaces `$matches` with an empty
 array. An invalid pattern, or a pattern that uses the removed `/e` modifier,
-returns `false` and does not replace `$matches`.
+returns `false` and does not replace `$matches`. The one difference from PHP is a
+`$matches` variable that the function first uses as a regex output: it is set to
+an empty array before the call, so after such a failed call it reads as `[]`,
+where PHP leaves it unset or, in a loop, keeps the captures of the previous
+iteration.
 
 `preg_match()` also accepts `$flags` and `$offset`. `PREG_OFFSET_CAPTURE` makes
 each entry a `[value, byte_offset]` pair, and `PREG_UNMATCHED_AS_NULL` reports
@@ -152,6 +156,30 @@ unmatched groups as `null` and keeps trailing ones. An order flag
 PHP's `ValueError`; other unknown bits are ignored, as in PHP. A call that passes
 `$flags` or `$offset` stores `$matches` as `array<mixed>` instead of
 `array<string>`.
+
+When the match passes a `(*MARK:name)` verb (also written `(*:name)`),
+`preg_match()` adds PHP's `MARK` entry after the numbered groups, holding the
+name of the last mark on the matching path. This is the key routers such as
+Symfony's compiled URL matcher and Tempest read to tell which alternative of a
+combined route regex matched:
+
+```php
+<?php
+$regex = '{^(?|/user/([^/]++)(*:21)|/post/(\d+)(*:42))$}';
+if (preg_match($regex, '/post/7', $matches)) {
+    echo (int) $matches['MARK']; // 42
+}
+```
+
+`MARK` is always a plain string, also under `PREG_OFFSET_CAPTURE` and
+`PREG_UNMATCHED_AS_NULL`, and a match that passes no mark has no `MARK` key.
+Because the entry has a string key, a `preg_match()` whose pattern may report a
+mark stores `$matches` as `array<mixed>`, like a call that passes `$flags` or
+`$offset`. That is every pattern except a string literal without a backtracking
+verb (no `(*` in it), which keeps the `array<string>` form: a pattern held in a
+variable or a constant, or built at run time, always takes the `array<mixed>`
+form. `preg_match_all()` and the callback of `preg_replace_callback()` do not
+report `MARK` yet, and neither does `preg_match()` inside `eval()`.
 
 `$offset` (for both `preg_match()` and `preg_match_all()`) starts the search at
 that byte offset while anchors, `\G`, and lookbehind still see the whole
@@ -164,6 +192,35 @@ returns `false` with `PREG_BAD_UTF8_OFFSET_ERROR`.
 PHP flags Termwind uses for width and trim styling. PHP's return type is
 `int|false`. elephc's type checker currently types the call as `mixed`, so a
 function declared to return `int` can still return `preg_match_all(...)`.
+
+A `preg_match_all()` call that passes neither `$flags` nor `$offset` stores
+`$matches` as `array<array<string>>`: one `array<string>` row per group, in
+pattern order. Each row is therefore a typed string array that array functions
+accept directly, as in `array_unique($matches[0])` or `return $matches[1];` from
+a function declared to return `array`. A call that passes `$flags` or `$offset`
+stores `$matches` as `array<mixed>`, because the cell shape then depends on the
+flags.
+
+The variable can still be given another value afterwards, as in
+`$matches = $matches[0];`. Another array assigned by a statement of the statement
+list the call ran in makes it `array<mixed>` again. Any other value makes it
+`mixed`, and so does any assignment on one path of a branch, in a loop body the
+call is not part of, or inside a larger expression such as a loop condition,
+because the other path still holds the captures:
+
+```php
+<?php
+preg_match_all('/\d+/', $text, $matches);
+if ($firstOnly) {
+    $matches = $matches[0][0]; // $matches is mixed from here on
+}
+```
+
+A `$matches` that is a reference to `array<mixed>`
+storage (a by-reference `array` parameter, or an alias of an array with mixed
+cells) keeps boxed cells. `array_map()` and `usort()` do not accept an array of
+string arrays yet, so apply them to a row (`array_map($fn, $matches[1])`) rather
+than to the whole `$matches`.
 
 | Constant | Behavior |
 |---|---|
@@ -276,8 +333,8 @@ Generated from the shared symbol catalog by `scripts/docs/gen_module_sections.py
 | [`preg_grep()`](./builtins/regex/preg_grep.md) | `(string $pattern, array $array, int $flags = 0): array|false` | `array|false` | ✓ | ✓ |
 | [`preg_last_error()`](./builtins/regex/preg_last_error.md) | `(): int` | `int` | ✓ | ✓ |
 | [`preg_last_error_msg()`](./builtins/regex/preg_last_error_msg.md) | `(): string` | `string` | ✓ | ✓ |
-| [`preg_match()`](./builtins/regex/preg_match.md) | `(string $pattern, string $subject, array $matches = null, int $flags = 0, int $offset = 0): int|false` | `int|false` | ✓ | ✓ |
-| [`preg_match_all()`](./builtins/regex/preg_match_all.md) | `(string $pattern, string $subject, mixed $matches = null, int $flags = 0, int $offset = 0): int|false` | `int|false` | ✓ | ✓ |
+| [`preg_match()`](./builtins/regex/preg_match.md) | `(string $pattern, string $subject, array &$matches = null, int $flags = 0, int $offset = 0): int|false` | `int|false` | ✓ | ✓ |
+| [`preg_match_all()`](./builtins/regex/preg_match_all.md) | `(string $pattern, string $subject, mixed &$matches = null, int $flags = 0, int $offset = 0): int|false` | `int|false` | ✓ | ✓ |
 | [`preg_replace()`](./builtins/regex/preg_replace.md) | `(string $pattern, string $replacement, string $subject): mixed` | `mixed` | ✓ | ✓ |
 | [`preg_replace_callback()`](./builtins/regex/preg_replace_callback.md) | `(string $pattern, callable $callback, string $subject): mixed` | `mixed` | ✓ | ✓ |
 | [`preg_split()`](./builtins/regex/preg_split.md) | `(string $pattern, string $subject, int $limit = -1, int $flags = 0): array|false` | `array|false` | ✓ | ✓ |

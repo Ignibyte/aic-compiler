@@ -221,6 +221,31 @@ emits the warning without calling the RHS object's `__toString()`. Raw RHS owner
 and generated assignment captures are retired after the write; converted bytes
 and expression results stay protected if that cleanup invokes a throwing destructor.
 
+## Writing a routine once for both architectures
+
+**Source:** `src/codegen_support/runtime/portable.rs`
+
+Most routines have one emitter per architecture. A byte-oriented routine whose
+logic does not depend on the instruction set can instead be written once on
+`Asm`, a small macro assembler: each operation (`mov`, `load`, `store`, `add`,
+`ldrb`, `branch`, `call`, ...) emits the equivalent AArch64 or x86_64
+instructions for the target of the emitter it wraps.
+
+- `t[0..6]` are six caller-saved temporaries (`x9`-`x14` on AArch64; `r8`,
+  `r9`, `r10`, `r11`, `rsi`, `rdi` on x86_64). On x86_64 the last ones overlap
+  the C argument registers, so move arguments out of `arg(i)` before using them.
+- `local(offset)` slots live below the frame pointer; a frame of `FRAME` bytes
+  has `FRAME - 16` usable bytes. A call clobbers every temporary, so values that
+  must survive one are stored in a slot.
+- Named register groups (`text`, `boxed`, `entry`, `unboxed`, `projection`,
+  `message`) carry the register conventions of the helpers a routine calls, such
+  as the string pair or the outputs of `__rt_hash_iter_next`.
+- Labels are local to the routine (`label`, `fresh`) and prefixed with its name.
+
+`unpack`, `http_build_query` and `get_html_translation_table` are written this
+way. The x86_64 output goes through the same stack-alignment audit as every
+other routine (`sysv_call_alignment.rs`).
+
 ## String routines
 
 **Source:** `src/codegen_support/runtime/strings/`
@@ -632,6 +657,32 @@ bridge archive for it as a `BridgeIdentity` requirement, so `extension_loaded('m
 stays true, but nothing in the archive is referenced. Arrays, nullable or coerced
 subjects, dynamic encodings, spread arguments and callable uses keep the bridge.
 
+UTF-8 case mapping takes the same route when the program asks nothing else of the
+bridge. `mb_strtolower()`, `mb_strtoupper()` and `mb_convert_case()` with a constant
+mode call `__rt_mb_case_utf8`; `mb_stripos()` and `mb_strripos()`, including the raw
+integer form the cast sink produces, call `__rt_mb_stripos_utf8`. The subjects must be
+typed `string`, the offset `int`, and the encoding omitted, a constant `null`, or a
+literal `UTF-8`/`UTF8`. Unlike validation these calls depend on mbstring state, the
+internal encoding and the substitute character, so they are native only when the whole
+program is: every setter of that state (`mb_internal_encoding()`,
+`mb_substitute_character()`, `ini_set()`) needs the bridge runtime, and a program that
+starts with a compile-time `--ini` mbstring or `default_charset` setting keeps the
+bridge as well. With the bridge out, the internal encoding is UTF-8 and the substitute
+character is `?` for the whole run. Discovery sets the `mb_case` runtime feature for
+such a program and clears it whenever the mbstring or eval bridge feature is on, so one
+program never mixes the two implementations.
+
+The helpers port the bridge's algorithm rather than approximate it: conversion in
+64-codepoint batches, Greek final sigma with its look-behind and look-ahead across
+batches, titlecase word state, full and simple mappings, and one substitute per maximal
+invalid sequence. Search folds both operands with simple case folding and replaces each
+invalid sequence by a `0xFF` byte, so malformed input matches only itself. They read six
+tables (`_mb_case_upper`, `_lower`, `_title`, `_fold`, `_cased`, `_ignorable`, about
+58 KiB together) emitted only with the `mb_case` feature.
+`scripts/mbstring/generate_runtime_case_tables.py` derives them from the bridge crate's
+Unicode tables into `src/codegen_support/runtime/data/mb_case/`, and a unit test fails
+when the two disagree.
+
 The bridge's codec tables are compacted at build time. `crates/elephc-mbstring/build.rs`
 reads the generated `src/encoding/data/*.bin` files named by `index_table!` and
 `dense_table!` in the catalog: sorted key/value indexes become fixed-width offset
@@ -954,9 +1005,36 @@ and only then does the host advance. The builder retains the first `auto` expans
 and rejects finalization after a failed entry. This allows callbacks between
 elements without retaining a Rust request-state borrow across PHP execution.
 
+### ext/standard string routines
+
+These routines back the native `ext/standard` string builtins and are emitted for
+both architectures. Most of their builtins also reach them from `eval()` through the
+runtime bridge. `str_rot13()` and `strpbrk()` run on their own Magician implementations
+inside `eval()`, and the locale helpers serve compiled numeric conversion (numeric
+strings, float formatting, `unserialize()`, JSON) rather than a builtin.
+
+| Routine | What it does |
+|---|---|
+| `__rt_strspn` | Length of the initial segment that matches (or, for `strcspn()`, avoids) a character mask, shared by `strspn()` and `strcspn()` |
+| `__rt_strpbrk_pos` | Offset of the first byte of a string that appears in a character set, searched through a 256-bit byte bitmap |
+| `__rt_strrchr_pos` | Last offset of one byte in a string, for `strrchr()` |
+| `__rt_substr_compare` | `substr_compare()` with PHP's offset, length, and case-insensitive rules |
+| `__rt_levenshtein` | Levenshtein distance with PHP's insertion, replacement, and deletion costs |
+| `__rt_soundex` | Four-character Soundex key |
+| `__rt_str_rot13` | Bytewise ROT13 that preserves NUL, punctuation, and non-ASCII bytes |
+| `__rt_str_shuffle` | Random permutation of a string's bytes |
+| `__rt_stripcslashes` / `__rt_quoted_printable_decode` | Decode C-style backslash escapes and quoted-printable text |
+| `__rt_convert_uuencode` / `__rt_convert_uudecode` | Uuencode and uudecode a binary string |
+| `__rt_utf8_encode` / `__rt_utf8_decode` | Convert between ISO-8859-1 and UTF-8 |
+| `__rt_htmlspecialchars_decode` | Decode the entities `htmlspecialchars()` produces, honoring the quote flags |
+| `__rt_get_html_translation_table` | Build the entity table for a table, flag, and charset selection from runtime data generated from PHP 8.5.10 |
+| `__rt_http_build_query` / `__rt_http_build_query_walk` | Encode nested arrays and objects as a query string; the walk recurses into nested keys |
+| `__rt_unpack` | Decode a binary string by an `unpack()` format into an array |
+| `__rt_locale_strtod` / `__rt_normalize_decimal_point` | `__rt_locale_strtod` parses numbers through `strtod_l` with a process-wide `"C"` locale; `__rt_normalize_decimal_point` asks `localeconv()` for the decimal separator and rewrites it to `.` in a formatted float. Numeric strings and float output keep `.` after `setlocale()` |
+
 ## Callable routines
 
-**Source:** `src/codegen_support/runtime/callables/` (7 files including `mod.rs`)
+**Source:** `src/codegen_support/runtime/callables/` (8 files including `mod.rs`)
 
 These routines implement the runtime fallback path for `is_callable()` when the argument is not a compile-time literal or statically known callable value, plus the `Closure::bind` family helper. They consult generated metadata for builtins, user functions, public methods, public static methods, and `__invoke` objects.
 
@@ -990,7 +1068,7 @@ Extern callback trampolines use the same descriptor invoker from a C-facing entr
 
 ## Array routines
 
-**Source:** `src/codegen_support/runtime/arrays/` (212 top-level Rust files plus 14 nested target/debug/test helpers)
+**Source:** `src/codegen_support/runtime/arrays/` (239 top-level Rust files plus 26 nested target/debug/test helpers)
 
 ### Core allocation
 
@@ -1146,7 +1224,9 @@ See [Memory Model](memory-model.md) for the hash table memory layout.
 | `__rt_hash_ksort` / `__rt_hash_krsort` | Sort an associative array by key, ascending or descending. Both take PHP's `$flags` word in the second argument register |
 | `__rt_hash_key_sort_enter` | Shared key-sort prologue: resolves PHP's `$flags` into a small comparator selector once per call, the way `php_get_key_compare_func` does, and parks it clear of the direction and key/value mode bits |
 | `__rt_hash_asort` / `__rt_hash_arsort` | Sort an associative array by value while preserving keys, ascending or descending |
-| `__rt_hash_sort_links` | Shared engine behind the four hash sorts: an allocation-free, stable bottom-up merge sort with `O(n log n)` comparisons that relinks the table's `prev`/`next`/`head`/`tail` chain, so buckets never move, key/value association is preserved, and no refcount changes |
+| `__rt_hash_uasort` / `__rt_hash_uksort` / `__rt_hash_uksort_boxed` | Sort an associative array with a user value or key comparator. The entry keeps the comparator and its capture environment in callee-saved registers, allocates the order buffer the engine stages each merge pass in, and runs the engine under an exception boundary: a throwing comparator frees the buffer, chains any exception that was already active, and rethrows, leaving the links of the last completed pass. `__rt_hash_uksort_boxed` serves hashes whose keys are statically `mixed`: each comparison boxes both keys with `__rt_mixed_from_value` (an integer key as tag 0, a string key as a copied tag-1 string), records the two boxes in two slots of the entry's own frame, passes them borrowed, and releases them after the call. The exception boundary releases both in-flight boxes before rethrowing. On AArch64 the comparison reaches the slots through the callee-saved `x21`. On x86_64 compiled frames restore `rbx` and `r12`, but compiled code and runtime helpers can clobber `r13`-`r15`, so the entry passes the slots' address to `__rt_hash_sort_links` as a fourth argument, and the engine and the comparison keep it in their own frames across the comparator call. Keeping the capture environment in `r13` across comparator calls is a known pre-existing x86_64 issue shared with `uasort()` and `usort()`, to be fixed separately. Frame-local slots follow their own sort: a nested mixed-key `uksort()` in the comparator has its own slots, and a comparator that suspends its fiber cannot see another fiber's boxes |
+| `__rt_hash_natsort` | Natural-order value sort of an int-keyed hash of integers, preserving keys |
+| `__rt_hash_sort_links` | Shared engine behind the hash sorts: a stable bottom-up merge sort with `O(n log n)` comparisons that relinks the table's `prev`/`next`/`head`/`tail` chain, so buckets never move, key/value association is preserved, and no refcount changes. Native comparators relink in place with no allocation; a user comparator records each pass's order in the buffer its entry passes in the third argument and publishes the links only once the pass is complete. On x86_64 a mixed-key `uksort()` entry passes the address of its two in-flight box slots as a fourth argument, which the engine hands to every comparison (AArch64 carries it in `x21` instead) |
 | `__rt_hash_sort_compare_entries` | Reads and compares the heads of two merge runs with exact `SORT_REGULAR` key semantics, a flag-selected key comparison, or PHP's general value comparison table |
 | `__rt_key_compare_regular` / `__rt_key_compare_exact_decimal_integers` / `__rt_key_parse_i64_decimal` | Key-comparison family behind the hash sorts: `SORT_REGULAR` key ordering with PHP's exact numeric-string rules, including overflow-safe decimal-integer comparison |
 | `__rt_key_compare_flagged` / `__rt_key_sort_int_bytes` / `__rt_key_sort_clip_nul` | The key comparisons `ksort()`/`krsort()` select with `$flags` other than `SORT_REGULAR`. Every byte-comparing mode spells an integer key out as decimal digits into the comparator's own frame first, then reuses `__rt_strcmp`, `__rt_strcasecmp` or `__rt_strnatcmp`; `SORT_NUMERIC` reads each key through `__rt_str_to_number` but compares two integer keys exactly rather than through a double; `SORT_LOCALE_STRING` clips both operands at the first NUL and stages them as NUL-terminated copies in one `__rt_heap_alloc` block before calling libc `strcoll`, then frees it, so it honours the active `LC_COLLATE` |
@@ -1163,6 +1243,7 @@ See [Memory Model](memory-model.md) for the hash table memory layout.
 | `__rt_array_walk` | Call callback on each element (side-effects); an optional third argument carries a captured-callback environment |
 | `__rt_usort` | Sort an indexed array of 8-byte payload slots using a user comparison callback; an optional third argument carries a captured-callback environment |
 | `__rt_usort_str` | Stable insertion sort over an indexed string array's 16-byte `[ptr][len]` slots using a user comparison callback that receives both strings as pointer/length pairs; an optional third argument carries a captured-callback environment |
+| `__rt_array_intersect_hash` | `array_intersect()` and `array_diff()` over hash storage: compares each first-operand value's string cast with the second operand's and keeps the first operand's keys |
 
 ### Reference counting
 
@@ -1232,7 +1313,7 @@ path for from a leaf helper.
 
 ## System routines
 
-**Source:** `src/codegen_support/runtime/system/` (50 top-level Rust files plus 61 files in nested JSON, serialization, date, and parsing modules; 111 Rust files recursively)
+**Source:** `src/codegen_support/runtime/system/` (59 top-level Rust files plus 65 files in nested JSON, serialization, date, and parsing modules; 124 Rust files recursively)
 
 ### `__rt_build_argv` — Build $argv array
 
@@ -1255,6 +1336,14 @@ At program start, the OS passes `argc` (argument count) in `x0` and `argv` (poin
 | `__rt_php_uname` | Read target runtime system information via libc `uname()`; supports PHP modes `a`, `s`, `n`, `r`, `v`, and `m` | `x1`/`x2` = mode string | `x1`/`x2` = selected uname string |
 | `__rt_php_binary` | Resolve the running executable path for `PHP_BINARY`, using procfs on Linux or dyld and realpath on Apple targets | None | owned PHP string |
 | `__rt_shell_exec` | Execute shell command and capture output via libc `popen()`/`pclose()` | `x1`/`x2` = command string | `x1`/`x2` = output string |
+| `__rt_startup_locale` | Select PHP's startup `LC_CTYPE` like php-src's `zend_reset_lc_ctype_locale()`: `setlocale(LC_CTYPE, "C.UTF-8")`, then `"C"` when the libc rejects it. The CLI entry and the `--web` master call it once; library entries leave the host's locale alone | — | — |
+| `__rt_cmd_max_len` | `sysconf(_SC_ARG_MAX)`, or `_POSIX_ARG_MAX` (4096) when it answers `-1`, cached in `_rt_cmd_max_len` on first use | — | `x0` = limit |
+| `__rt_escapeshellarg` / `__rt_escapeshellcmd` | Port php-src's `php_escape_shell_arg()` / `php_escape_shell_cmd()`: bytes below `0x80` go straight to the escaping rules, other bytes are classified with libc `mblen()` under the active `LC_CTYPE` (invalid bytes dropped, multibyte characters copied). The output is reserved from the concat buffer at the worst-case size and published only on success | `x1`/`x2` = string | `x1`/`x2` = escaped string; `x0` = status: 0 ok, 1 NUL byte, 2 input past `ARG_MAX - 3`, 3 result past `ARG_MAX + 1` |
+| `__rt_last_error_record` | Record the last diagnostic for `error_get_last()` at php-src's `php_error_cb` points (before `error_reporting` and `@` apply), keeping private copies of the message and file | type, message, file, line | — |
+| `__rt_error_get_last` / `__rt_error_clear_last` | Return the recorded error as a fresh `["type", "message", "file", "line"]` array or `null`, or free the record | — | `x0` = boxed `Mixed` (get) |
+| `__rt_shutdown_register` | Append a `register_shutdown_function()` entry (retained callable descriptor, boxed argument container, registration scope) to the FIFO queue | descriptor, arguments, scope | — |
+| `__rt_shutdown_hook` / `__rt_shutdown_run` | Run the queue once from every exit path (end of script, `exit()`, fatal exits, uncaught exceptions), before destructors and the output flush; the hook does nothing until something is registered | `x0` = force flag | — |
+| `__rt_shutdown_release` | Drop the queue between `--web` requests | — | — |
 
 ### Call-stack overflow guard
 
@@ -1309,7 +1398,7 @@ backend that registered its handler.
 
 ## Exception routines
 
-**Source:** `src/codegen_support/runtime/exceptions.rs` plus `src/codegen_support/runtime/exceptions/` (23 top-level Rust files plus 2 nested cleanup helpers)
+**Source:** `src/codegen_support/runtime/exceptions.rs` plus `src/codegen_support/runtime/exceptions/` (24 top-level Rust files plus 3 nested cleanup helpers)
 
 elephc lowers exceptions with a small runtime layer around the libc `_setjmp` / `_longjmp` pair on every supported target. These internal boundaries do not save or restore the signal mask, so ordinary protected releases avoid a signal-mask syscall and deliberate PHP signal-mask changes survive a throw. PCNTL dispatch restores its own temporary mask before exception unwinding resumes a handler outside that dispatch; exceptions caught inside a signal handler keep the current masked snapshot active. Codegen publishes the current exception object into `_exc_value`, pushes a handler record into `_exc_handler_top`, and then uses these helpers to unwind, match catch clauses, and resume control flow through `catch` / `finally`.
 
@@ -1509,19 +1598,21 @@ Every parsed hash entry is inserted through `__rt_unser_store_entry` instead of 
 ### Regex routines
 
 **Files:** `system/preg_strip.rs`, `system/pcre_to_posix.rs`,
-`system/mb_ereg_match.rs`, `system/preg_match.rs`,
+`system/mb_ereg_match.rs`, `system/preg_match.rs`, `system/preg_mark.rs`,
 `system/preg_match_all.rs`, `system/preg_match_all_capture.rs`,
 `system/preg_replace.rs`, `system/preg_replace_callback.rs`,
 `system/preg_split.rs`; the embedded shim
 source is `src/native_deps/recipes/pcre2_shim.c`.
 
 Generated runtime assembly calls only the versioned
-`elephc_pcre2_v1_compile`, `elephc_pcre2_v1_exec`, and
+`elephc_pcre2_v1_compile`, `elephc_pcre2_v1_exec`, `elephc_pcre2_v1_last_mark`, and
 `elephc_pcre2_v1_free` ABI. The Elephc-owned C shim uses PCRE2's POSIX wrapper
 internally, but no `regex_t`, `regmatch_t`, `regoff_t`, or other PCRE2-owned
 layout crosses the boundary. `compile` returns an opaque handle and slot count;
 `exec` writes fixed 16-byte `[start, end]` signed-64-bit pairs, initializing
-unmatched and surplus slots to `[-1, -1]`.
+unmatched and surplus slots to `[-1, -1]`. `last_mark` returns the name of the
+last `(*MARK:name)` verb on the matching path of the latest successful `exec`, as
+a pointer into the compiled pattern that stays valid until `free`.
 
 `__rt_preg_strip` parses PHP delimiters the way php-src does (leading whitespace,
 bracket pairs with nesting, the first unescaped closer) and maps the modifiers
@@ -1556,6 +1647,7 @@ maps the stored `_preg_last_error` code to PHP's message table.
 |---|---|---|---|
 | `__rt_preg_match` | Test if a regex matches the subject string. Compiles the pattern, executes once, frees. The removed `/e` modifier and a failed compile return the failure sentinel before a match result is produced | pattern + subject strings | `x0`/`rax` = 1 (match), 0 (no match), or -1 (PHP `false`) |
 | `__rt_preg_match_capture` | Test once and materialize PHP's optional `$matches` array from the shim-reported slot count and fixed offset pairs, omitting trailing unmatched captures while keeping interior unmatched captures as empty strings. `/e` is rejected before compilation. The -1 path still returns a fresh empty array so the caller can release it without storing it | pattern + subject strings | `x0`/`rax` = 1, 0, or -1; `x1`/`rdx` = matches array pointer |
+| `__rt_preg_capture_mark` | Add PHP's `MARK` entry to the finished row of a boxed `preg_match()` capture. Asks the shim for the last mark of the match; when there is one, rebuilds the packed `array<mixed>` row as hash storage with `__rt_array_to_hash` (numbered groups keep their integer keys), releases the row, and inserts `MARK` last as a boxed Mixed string. Without a mark the row is returned unchanged. Called by the single-match mode of `__rt_preg_match_all_capture` before it frees the regex, which owns the name. The typed `array<string>` helper never calls it: the checker selects the boxed form for every pattern that may report a mark | `x0`/`rdi` = live regex handle, `x1`/`rsi` = owned matches row | `x0`/`rax` = owned matches array or hash |
 | `__rt_preg_match_all` | Count all non-overlapping matches by repeatedly executing the regex with advancing offsets | pattern + subject strings | `x0` = match count |
 | `__rt_preg_match_all_capture` | Fill `preg_match_all()`'s by-reference `$matches` for numbered groups. `PREG_PATTERN_ORDER` uses `$matches[group][match]`, `PREG_SET_ORDER` uses `$matches[match][group]`, `PREG_OFFSET_CAPTURE` boxes `[value, offset]`, and `PREG_UNMATCHED_AS_NULL` uses null (offset `-1` with offset capture). Unsupported extra flag bits, or both order bits at once, return count 0 and `[]` | pattern + subject strings + flags | `x0`/`rax` = match count, `x1`/`rdx` = matches array |
 | `__rt_preg_replace` | Replace all regex matches with a replacement string. Builds the result incrementally in the concat buffer and expands `$0`..`$99` / `\0`..`\99` from the PCRE2 capture vector. Every exec searches the whole subject with `REG_STARTEND`, and later ones use the shim's global continuation, so empty matches and the subject end behave like php-src | pattern + replacement + subject | `x1`/`x2` = result string |
@@ -1564,7 +1656,7 @@ maps the stored `_preg_last_error` code to PHP's message table.
 
 ## I/O routines
 
-**Source:** `src/codegen_support/runtime/io/` (126 top-level files plus 1 nested response-metadata helper)
+**Source:** `src/codegen_support/runtime/io/` (137 top-level files plus 2 nested response-metadata helpers)
 
 These routines handle file and filesystem operations through target-aware libc/syscall helpers. PHP strings (pointer + length) must be converted to null-terminated C strings before passing to C or OS APIs — `__rt_cstr` handles the primary buffer and also emits `__rt_cstr2` for routines that need a second simultaneous C string.
 
@@ -1575,6 +1667,10 @@ The first table covers the file/filesystem core; the subsections after it cover 
 | `__rt_cstr` | Convert PHP string (ptr+len) to null-terminated C string |
 | `__rt_fopen` | Open file via target-aware `open()` handling, or return `-1` after emitting a suppressible warning for open failures and invalid modes |
 | `__rt_fgets` | Read line from file descriptor |
+| `__rt_fgets_max` | Bounded line read used by `fgetcsv()`'s `$length`; `__rt_fgets` branches to it with no budget |
+| `__rt_csv_controls` | Validate the `$separator`, `$enclosure`, and `$escape` controls of the CSV functions and pack them into one control word; an invalid control returns a negative code and the call-site lowering raises PHP's `ValueError` |
+| `__rt_csv_parse` | The CSV record parser shared by `str_getcsv()` and `fgetcsv()`, a port of php-src's `php_fgetcsv()` with multi-line quoted fields |
+| `__rt_fd_slot_grow` / `__rt_fd_table_clear` | Grow a per-descriptor runtime table (EOF flags, stream filters, TLS sessions, popen and dir handles) to cover a new fd, or zero-fill a table's entries for the `--web` request reset |
 | `__rt_fgetc` | Read a single byte from a file descriptor (tail-calls `__rt_fread` with length 1) |
 | `__rt_feof` | Check end-of-file flag for a file descriptor |
 | `__rt_fread` | Read N bytes from file descriptor |
@@ -1735,7 +1831,7 @@ These helpers support the compiler-specific pointer builtins.
 
 ## zval bridge routines
 
-**Source:** `src/codegen_support/runtime/zval/` (11 files including `mod.rs`)
+**Source:** `src/codegen_support/runtime/zval/` (12 files including `mod.rs`)
 
 These helpers back the PHP `zval` bridge extension: they convert elephc runtime values (boxed `Mixed` cells, indexed/hash arrays, strings) into PHP `zval` / `zend_string` / `zend_array` structures and back. String and array children are freshly allocated through `__rt_heap_alloc`, so a produced `zval` owns independent PHP-shaped storage.
 
@@ -1803,7 +1899,7 @@ so collection resolves resurrection before notifying unreachable keys.
 | `__rt_weak_reference_retire` | Clear forward and reverse weak-reference identity before object or wrapper storage reuse |
 | `__rt_weak_map_notify` | Retire native weak-reference observers and invoke the registered WeakMap key-retirement callback when needed |
 
-**Source:** `src/codegen_support/runtime/objects/` (19 files)
+**Source:** `src/codegen_support/runtime/objects/` (22 files)
 
 These helpers support `stdClass`, `json_decode()` object results, boxed Mixed property/index access, object destructor dispatch, and dynamic `new $name()` instantiation. `stdClass` instances use a compact `[class_id][hash_ptr]` payload, with dynamic properties stored in a hash of boxed `Mixed` values.
 
@@ -1890,7 +1986,7 @@ Generators are stamped as object heap blocks (heap kind `4`) because `Generator`
 
 ## Fiber routines
 
-**Source:** `src/codegen_support/runtime/fibers/` (4 top-level files plus 4 files in the `api/` subdirectory)
+**Source:** `src/codegen_support/runtime/fibers/` (5 top-level files plus 4 files in the `api/` subdirectory)
 
 These helpers implement PHP 8.1-style cooperative coroutines. They are emitted by the shared runtime on every supported target.
 
@@ -1974,6 +2070,9 @@ they are internal assembly interfaces.
 | `__rt_mb_decode_numericentity_len`, `__rt_mb_encode_numericentity_len` | `strings/mbstring/numericentity_len.rs` | Compute admitted full-range numeric-entity encode or decode lengths. |
 | `__rt_mb_utf8_to_latin1` | `strings/mbstring/utf8_latin1.rs` | Convert admitted UTF-8 codepoints to ISO-8859-1 bytes. |
 | `__rt_mb_strlen_utf8` | `strings/mbstring/utf8_strlen.rs` | Count valid UTF-8 codepoints, returning the fallback sentinel for invalid input. |
+| `__rt_mb_case_utf8` | `strings/mbstring/utf8_case.rs` | Convert UTF-8 case in any `MB_CASE_*` mode into a fresh owned string, substituting invalid sequences. Emitted with the `mb_case` feature. |
+| `__rt_mb_stripos_utf8` | `strings/mbstring/utf8_case.rs` | Find the first or last character position by simple case folding, or report a missing needle or an offset outside the haystack. Emitted with the `mb_case` feature. |
+| `__rt_mb_utf8_next`, `__rt_mb_case_prop`, `__rt_mb_case_map` | `strings/mbstring/utf8_case.rs` | Leaf steps of the two helpers above: decode one sequence, test a property range table, map one codepoint. |
 | `__rt_mbstring_status_diagnostics` | `strings/mbstring.rs` | Translate bridge status into ordinary runtime diagnostics after the Rust state borrow ends. |
 | `__rt_str_transient_base` | `strings/str_persist.rs` | Authenticate an exact live transient-string payload base before adopting it. |
 | `__rt_str_dup_owned` | `strings/strcopy.rs` | Allocate an independent owned copy of string bytes. |
@@ -2172,7 +2271,7 @@ _cstr_base: .quad _cstr_buf  ; current primary C-string block
 _cstr_cap: .quad 4096        ; current primary C-string capacity
 _cstr2_base: .quad _cstr_buf2; current secondary C-string block
 _cstr2_cap: .quad 4096       ; current secondary C-string capacity
-.comm _eof_flags, 256        ; EOF flag per file descriptor
+_eof_flags: .quad 0, 0, 0, 0, 1 ; growable per-fd EOF table: block ptr, capacity, zero entry, stride
 .comm _principal_lookup_buf, 4096 ; passwd/group lookup line buffer
 .comm _elephc_openssl_cipher_iv_length_fn, 8 ; published libcrypto bridge IV-length callback
 .comm _elephc_openssl_cipher_methods_fn, 8 ; published libcrypto bridge cipher-list callback
@@ -2214,6 +2313,16 @@ Additionally, the runtime emits static data tables:
 - `_php_uname_mode_len_msg`, `_php_uname_mode_value_msg` — fatal `php_uname()` argument diagnostics for invalid mode strings
 - `_filetype_*`, `_stat_key_*`, `_dirname_*`, `_pathinfo_key_*`, `_parse_url_*`, `_tmpfile_template` — file metadata, path, URL-component, stat-array, and temporary-file lookup strings used by runtime helpers
 - `_locale_utf8_name`, `_locale_env_name` — locale selectors used by runtime helpers that need host locale fallback
+- `_elephc_c_locale`, `_elephc_c_locale_name` - the process-wide `"C"` locale handle `__rt_locale_strtod` passes to `strtod_l`, so numeric parsing ignores `LC_NUMERIC`
+- `_strtok_ptr`, `_strtok_len`, `_strtok_pos`, `_strtok_active` - the string and position `strtok()` continues from across calls
+- `_hebrev_class`, `_hebrev_mirror` - byte-class and bracket-mirror tables used by `hebrev()`
+- `_preg_mark_key` - the `MARK` key `__rt_preg_capture_mark` appends to a compiled `preg_match()` result
+- `_rt_last_error_type`, `_rt_last_error_message`, `_rt_last_error_message_len`, `_rt_last_error_file`, `_rt_last_error_file_len`, `_rt_last_error_line` - the record behind `error_get_last()`; `_rt_last_error_k_*` hold its array keys and `_rt_last_error_unknown` the `Unknown` file name
+- `_rt_shutdown_head`, `_rt_shutdown_tail`, `_rt_shutdown_running`, `_rt_shutdown_hook` - the `register_shutdown_function()` FIFO queue, its run-once flag, and the exit-path hook slot that stays empty until a callback is registered
+- `_rt_tempnam_*` - `tempnam()` notice and error texts, the `/tmp` fallback directory, and path fragments
+- `_std_streams_marked`, `_fd_slot_sink` - the once flag that marks descriptors 0-2 as `php://` streams, and the scratch entry per-descriptor tables return for synthetic fds
+- `_elephc_proc_release_fn` - `elephc_proc_release`'s address, published by `proc_open()` so the shared resource destructor can reap a dropped process without naming the bridge
+- `_ffi_cdata_class_id`, `_ffi_cdata_type_name_offset`, `_ffi_ctype_class_id`, `_ffi_ctype_type_name_offset` - the `FFI\CData`/`FFI\CType` class ids and hidden type-name slot offsets `var_dump()` uses to print `FFI\CData:<C type>`; `(-1, 0)` without FFI
 - `_json_true`, `_json_false`, `_json_null` — JSON keyword strings used by `__rt_json_encode_bool` and `__rt_json_encode_null`
 - `_json_int_max_str`, `_json_int_min_str` — decimal threshold strings used by `JSON_BIGINT_AS_STRING` overflow detection without wrapping through integer parsing
 - `_json_err_msg_0` ... `_json_err_msg_10`, `_json_err_msg_table`, `_json_err_msg_count`, `_json_err_loc_prefix`, `_json_err_loc_colon` — `json_last_error_msg()` lookup data and location-suffix fragments for the supported `JSON_ERROR_*` code range
@@ -2227,7 +2336,7 @@ Additionally, the runtime emits static data tables:
 - `_class_vtable_ptrs`, `_class_vtable_<id>` — per-class virtual-method tables used by inheritance dispatch through `class_id`
 - `_class_static_vtable_ptrs`, `_class_static_vtable_<id>` — per-class static-method tables used by late static binding
 - `_class_destruct_ptrs` — class_id-indexed `__destruct` method pointers (or `0`) consulted by `__rt_call_object_destructor` during object deep-free
-- `_classes_by_name`, `_classes_by_name_count` — case-insensitive `name -> (class_id, object size)` lookup table used by `__rt_new_by_name` for `new $variable()`
+- `_classes_by_name`, `_classes_by_name_count` — case-insensitive `name -> (class_id, object size)` lookup table used by `__rt_new_by_name` for `new $variable()`; after every compiled name it holds one extra row per PHPDoc template name, pointing at the instantiation that owns it (`ClassInfo::owns_php_name`)
 - `static_property_symbol(...)`-derived `.comm` slots: 24-byte storage slots for effective declaring static properties, shared by inherited static properties until a subclass redeclares the property
 - `enum_case_symbol(...)`-derived `.comm` slots — singleton backing storage for enum cases emitted from user program metadata
 
@@ -2271,3 +2380,8 @@ from an explicitly supplied null context.
 | `__rt_heap_allocation_failed` | `src/codegen_support/runtime/arrays/heap_alloc.rs` | Shared heap-exhaustion entry, including native-library recovery boundaries. |
 | `__rt_mixed_bit_not` | `src/codegen_support/runtime/arrays/mixed_bit_not.rs` | Builds an independently owned bitwise-complement result from a borrowed boxed value, preserving integer, byte-string and conversion diagnostics. |
 | `__rt_warning_append` | `src/codegen_support/runtime/warning_dispatch.rs` | Shared continuation that appends a full warning or fragment to the pending diagnostic buffer. |
+| `__rt_array_set_callable` | [`array_set_callable.rs`](../../src/codegen_support/runtime/arrays/array_set_callable.rs) | Updates a refcounted indexed-array slot, preserving copy-on-write and retiring the old payload. |
+| `__rt_eval_protected_serialize`, `__rt_eval_protected_unserialize` | [`serialization.rs`](../../src/codegen_support/runtime/eval_bridge/serialization.rs) | Converts a throw from nested serialization hooks into Magician's pending-throwable status. |
+| `__rt_file_get_contents_wrapper` | [`file_get_contents_wrapper.rs`](../../src/codegen_support/runtime/io/file_get_contents_wrapper.rs) | Opens a registered stream wrapper with the active stream context, drains it, and closes the stream. |
+| `elephc_runtime_stream_wrapper_class` | [`stream_wrapper_class.rs`](../../src/codegen_support/runtime/io/stream_wrapper_class.rs) | Supplies the registered class name for a stream-open warning from `ZipArchive::extractTo()`. |
+| `__rt_zip_register_stream_meta` | [`zip_stream_meta.rs`](../../src/codegen_support/runtime/io/zip_stream_meta.rs) | Records the stream kind, URI, and mode used by `stream_get_meta_data()` for Zip streams. |
