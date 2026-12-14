@@ -122,12 +122,18 @@ pub(super) fn object_class_has_tostring(ctx: &FunctionContext<'_>, class_name: &
         || interface_declares_tostring(ctx, class_name)
 }
 
-/// Returns true when `name` is an interface whose contract includes `__toString()`.
+/// Returns true when `name` is an interface whose contract includes a `__toString()` that the
+/// interface table can call with the receiver alone.
+///
+/// The `func_args` pass may give the method a hidden argument collector, and its table slot
+/// then expects that operand too. Such an interface answers false, and the conversion reaches
+/// the method through the runtime class's adapter-aware dispatch instead.
 pub(super) fn interface_declares_tostring(ctx: &FunctionContext<'_>, name: &str) -> bool {
     ctx.module
         .interface_infos
         .get(name)
-        .is_some_and(|interface_info| interface_info.methods.contains_key("__tostring"))
+        .and_then(|interface_info| interface_info.methods.get("__tostring"))
+        .is_some_and(|signature| signature.params.is_empty())
 }
 
 /// Emits PHP's fatal diagnostic for object-to-string conversion without `__toString()`.
