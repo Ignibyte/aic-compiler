@@ -994,6 +994,30 @@ for ($i = 0; $i < 3; $i++) {
     assert_eq!(out, "aa|<bb>|cc|\n".repeat(3));
 }
 
+/// Verifies the same conversions in a program that may call `eval()`, where the `func_args`
+/// pass gives every method, the interface's `__toString()` included, a hidden collector.
+#[test]
+fn test_string_conversion_through_an_interface_in_an_eval_program() {
+    let out = compile_and_run(
+        r#"<?php
+interface Body { public function __toString(): string; }
+interface Page extends Body {}
+final class Text implements Page {
+    public function __construct(private string $s) {}
+    public function __toString(): string { return str_repeat($this->s, 2); }
+}
+function cast(Body $b): string { return (string) $b; }
+function glue(Body $b): string { return "<" . $b . ">"; }
+function show(Page $p): void { echo $p, "|"; }
+echo cast(new Text("a")), "|", glue(new Text("b")), "|";
+show(new Text("c"));
+echo "\n";
+if (getenv('ELEPHC_NEVER_SET') === 'set') { eval(''); }
+"#,
+    );
+    assert_eq!(out, "aa|<bb>|cc|\n");
+}
+
 /// Verifies that the implicit `__toString()` of a cast or an echo, and the `count()` of a
 /// Countable, run a subclass's override when the value is typed by its parent class.
 #[test]
