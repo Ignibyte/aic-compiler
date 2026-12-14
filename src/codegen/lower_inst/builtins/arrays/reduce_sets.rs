@@ -177,10 +177,14 @@ pub(crate) fn lower_array_merge(ctx: &mut FunctionContext<'_>, inst: &Instructio
     super::super::ensure_arg_count(inst, "array_merge", 2)?;
     let first = expect_operand(inst, 0)?;
     let second = expect_operand(inst, 1)?;
-    if !crate::builtins::array_merge_takes_indexed_fast_path(
-        &ctx.value_php_type(first)?,
-        &ctx.value_php_type(second)?,
-    ) {
+    // The checker types the result from the source operands: a boxed `array` result stays boxed
+    // even when lowering has since copied a sorted int-keyed hash operand to a packed list.
+    if inst.result_php_type.is_php_array()
+        || !crate::builtins::array_merge_takes_indexed_fast_path(
+            &ctx.value_php_type(first)?,
+            &ctx.value_php_type(second)?,
+        )
+    {
         return super::boxed_merge::lower_boxed_array_merge(ctx, inst, first, second);
     }
     let elem_ty = compatible_eight_byte_indexed_array_element_type(
