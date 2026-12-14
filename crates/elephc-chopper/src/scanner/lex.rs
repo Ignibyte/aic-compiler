@@ -587,7 +587,7 @@ impl<'a, C: CompilerOutput> Lexer<'a, C> {
     fn scan_php(&mut self) {
         if C::ACTIVE {
             let tail = &self.source[self.i..];
-            let trivia = compiler_trivia_len(tail);
+            let trivia = compiler_trivia_len(tail, !self.forbid_tags);
             if trivia != 0 {
                 self.i += trivia;
                 return;
@@ -1500,7 +1500,7 @@ pub(crate) fn scan_compiler<C: CompilerOutput>(
     let number_profile = if validation { NumberProfile::Validation } else { NumberProfile::Compiler };
     let mut lexer = Lexer { mode: Mode::Php, forbid_tags, number_profile, ..Lexer::new(source, compiler) };
     if requires_open_tag {
-        lexer.i = compiler_trivia_len(source);
+        lexer.i = compiler_trivia_len(source, false);
         if !source[lexer.i..].starts_with(b"<?php") {
             lexer.emit_compiler(CompilerLexeme::MissingOpenTag, lexer.i);
             return lexer.compiler;

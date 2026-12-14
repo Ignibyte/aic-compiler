@@ -206,20 +206,11 @@ fn test_open_tag_with_block_comment_no_code() {
     assert_eq!(t, vec![Token::OpenTag, Token::Eof]);
 }
 
-/// Verifies a `?>` close tag lowers to `;`, and the HTML after it to `echo "…";`.
+/// Verifies a `?>` close tag eats one newline and the HTML after it is one `InlineHtml` token.
 #[test]
-fn test_close_tag_lowers_to_semicolon_and_html_echo() {
+fn test_close_tag_html_is_one_inline_token() {
     let t = tokens("<?php $a = 1; ?>\n<p>x</p>");
-    assert_eq!(
-        t[5..],
-        [
-            Token::Semicolon,
-            Token::Echo,
-            Token::StringLiteral("<p>x</p>".to_string()),
-            Token::Semicolon,
-            Token::Eof,
-        ]
-    );
+    assert_eq!(t[5..], [Token::InlineHtml("<p>x</p>".to_string()), Token::Eof]);
 }
 
 /// Verifies `<?=` lowers to `echo` and `<?phpX` stays inside the HTML text.
@@ -230,13 +221,11 @@ fn test_short_echo_tag_and_glued_open_tag() {
         t,
         vec![
             Token::OpenTag,
-            Token::Semicolon,
-            Token::Echo,
-            Token::StringLiteral("a<?phpX b".to_string()),
-            Token::Semicolon,
+            Token::InlineHtml("a<?phpX b".to_string()),
+            Token::OpenTag,
             Token::Echo,
             Token::IntLiteral(1),
-            Token::Semicolon,
+            Token::InlineHtml(String::new()),
             Token::Eof,
         ]
     );
@@ -247,8 +236,7 @@ fn test_short_echo_tag_and_glued_open_tag() {
 fn test_line_comments_end_at_close_tag() {
     for source in ["<?php // c ?>tail", "<?php # c ?>tail"] {
         let t = tokens(source);
-        assert_eq!(t[1..3], [Token::Semicolon, Token::Echo], "{source}");
-        assert_eq!(t[3], Token::StringLiteral("tail".to_string()), "{source}");
+        assert_eq!(t, [Token::OpenTag, Token::InlineHtml("tail".to_string()), Token::Eof], "{source}");
     }
 }
 

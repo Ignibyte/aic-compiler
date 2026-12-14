@@ -113,7 +113,13 @@ impl Projection<'_> {
             }
             CompilerLexeme::InlineHtml => {
                 self.pending_close_tag = false;
-                Token::InlineHtml(text.to_string())
+                // Through the literal encoding, as a string body is: a private-use character
+                // in the HTML is escaped, never read back as one of the byte markers.
+                let mut html = String::with_capacity(text.len());
+                for ch in text.chars() {
+                    elephc_builtin_contract::string_literal::push_literal_char(ch, &mut html);
+                }
+                Token::InlineHtml(html)
             }
             CompilerLexeme::Attribute => Token::AttrOpen,
             CompilerLexeme::Variable => literals::variable_token(&text[1..], &self.cursor)?,
