@@ -163,8 +163,6 @@ pub mod ffi_prelude;
 pub mod tokenizer_prelude;
 /// TOKEN_PARSE validation through the compiler AST parser.
 pub use elephc_chopper::syntax::tokenizer_validation;
-/// Conditionally-injected PHP-written stdlib functions (`pack`, `unpack`).
-pub mod stdlib_prelude;
 /// Conditionally-injected `var_export` prelude (elephc-PHP rendering function).
 pub mod var_export_prelude;
 /// Conditionally-injected `preg_grep()` prelude.

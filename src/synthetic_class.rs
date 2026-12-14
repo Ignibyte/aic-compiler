@@ -516,17 +516,6 @@ pub fn e_clone(value: Expr) -> Expr {
     Expr::new(ExprKind::Clone(Box::new(value)), Span::dummy())
 }
 
-/// `value instanceof ClassName`, with the class fully qualified.
-pub fn e_instanceof(value: Expr, class_name: &str) -> Expr {
-    Expr::new(
-        ExprKind::InstanceOf {
-            value: Box::new(value),
-            target: crate::parser::ast::InstanceOfTarget::Name(fq_name(class_name)),
-        },
-        Span::dummy(),
-    )
-}
-
 /// `@value`, PHP's error-suppression operator.
 ///
 /// The prelude uses it where php's own engine performs an operation that must never surface a
