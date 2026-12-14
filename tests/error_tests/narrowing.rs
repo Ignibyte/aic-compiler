@@ -500,25 +500,6 @@ function get(?Service $service, ?Service $replacement, bool $flag, bool $other):
     }
 }
 
-/// A call that takes the guarded local by reference may rebind it, so `$x === null || f($x)`
-/// keeps no non-null type past the early return.
-#[test]
-fn test_error_or_guard_drops_past_a_by_reference_call() {
-    expect_error(
-        "<?php function reset_it(?string &$x): bool { $x = null; return true; } function need(string $x): void {} function run(?string $x): void { if ($x === null || !reset_it($x)) { return; } need($x); }",
-        "expects string",
-    );
-}
-
-/// A method of the called name that takes the guarded local by reference may rebind it, even
-/// when another class's method of that name takes it by value, so the guard does not survive.
-#[test]
-fn test_error_or_guard_drops_past_a_by_reference_method_call() {
-    expect_error(
-        "<?php final class Keep { public function check(?string $x): bool { return true; } } final class Reset { public function check(?string &$x): bool { $x = null; return true; } } function need(string $x): void {} function run(Reset $r, ?string $x): void { if ($x === null || !$r->check($x)) { return; } need($x); }",
-        "expects string",
-    );
-}
 /// A later `&&` / `||` operand that only READS the guarded local keeps the earlier guard, even
 /// though it calls a builtin, a user function, a method or a constructor. Each fixture used to
 /// lose the guard at the call and report the unnarrowed type.
@@ -661,4 +642,24 @@ fn test_regex_output_rebound_in_one_arm_keeps_its_capture_in_the_sibling_arm() {
     }
     // The sibling arm can still rebind the capture it kept.
     expect_no_error(r#"<?php function f(bool $c): int { preg_match_all("/(a+)/", "aba", $m); if ($c) { $m = "x"; } else { $m = $m[0]; return count($m); } return 0; } echo f(false);"#);
+}
+
+/// A call that takes the guarded local by reference may rebind it, so `$x === null || f($x)`
+/// keeps no non-null type past the early return.
+#[test]
+fn test_error_or_guard_drops_past_a_by_reference_call() {
+    expect_error(
+        "<?php function reset_it(?string &$x): bool { $x = null; return true; } function need(string $x): void {} function run(?string $x): void { if ($x === null || !reset_it($x)) { return; } need($x); }",
+        "expects string",
+    );
+}
+
+/// A method of the called name that takes the guarded local by reference may rebind it, even
+/// when another class's method of that name takes it by value, so the guard does not survive.
+#[test]
+fn test_error_or_guard_drops_past_a_by_reference_method_call() {
+    expect_error(
+        "<?php final class Keep { public function check(?string $x): bool { return true; } } final class Reset { public function check(?string &$x): bool { $x = null; return true; } } function need(string $x): void {} function run(Reset $r, ?string $x): void { if ($x === null || !$r->check($x)) { return; } need($x); }",
+        "expects string",
+    );
 }

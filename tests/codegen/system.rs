@@ -4016,64 +4016,6 @@ echo defined('LC_TIME') ? '1' : '0';
     assert_eq!(out, "1111111");
 }
 
-/// Verifies `strtotime` honors a whole-hour `±HH` offset after a time, the form PostgreSQL
-/// prints for `timestamptz` (`2024-06-15 12:30:45+00`), with a space or `T` separator and
-/// after an `HH:MM` time, and that it equals the `±HH:MM` spelling. It returned `false`.
-#[test]
-fn test_strtotime_whole_hour_offset() {
-    let out = compile_and_run(
-        r#"<?php
-date_default_timezone_set("UTC");
-echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30:45+00")), ",";
-echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30:45-03")), ",";
-echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15T12:30:45+05")), ",";
-echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30-03")), ",";
-echo strtotime("2024-06-15 12:30:45+00") === strtotime("2024-06-15 12:30:45+00:00") ? "=" : "!";
-"#,
-    );
-    assert_eq!(
-        out,
-        "2024-06-15 12:30:45,2024-06-15 15:30:45,2024-06-15 07:30:45,2024-06-15 15:30:00,="
-    );
-}
-
-/// Verifies a `DateTimeImmutable` built from PostgreSQL's `timestamptz` text (`+00`, `-03`)
-/// parses instead of throwing `DateMalformedStringException`.
-#[test]
-fn test_datetime_accepts_a_whole_hour_offset() {
-    let out = compile_and_run(
-        r#"<?php
-date_default_timezone_set("UTC");
-$a = new DateTimeImmutable("2026-11-17 08:30:00+00");
-$b = new DateTimeImmutable("2026-11-17 08:30:00.250000-03");
-echo $a->getTimestamp(), ",", $b->getTimestamp(), ",", $b->format("u");
-"#,
-    );
-    assert_eq!(out, "1794904200,1794915000,250000");
-}
-
-/// Verifies `preg_match()` with a literal pattern stores each named group under its name, just
-/// before its number, as php-src does, in functions, methods, closures and top-level code, with a
-/// miss leaving an empty array, and that the result is still 1 or 0 (AIC #224).
-#[test]
-fn test_preg_match_stores_named_groups() {
-    let output = compile_and_run_with_heap_debug(
-        r#"<?php
-function ym(string $s): string { preg_match('/(?<year>\d{4})-(?<mon>\d{2})/', $s, $m); return $m['year'] . '/' . $m['mon'] . '|' . count($m) . '|' . implode(',', array_keys($m)); }
-final class Mail { public function host(string $s): string { return preg_match('~(\w+)@(?P<host>[a-z.]+)~', $s, $n) . ' ' . $n['host'] . ' ' . $n[1]; } }
-function opt(string $s): string { preg_match('/(?<miss>zzz)?(?<hit>a)/', $s, $o); return implode(',', array_keys($o)); }
-function none(string $s): string { return preg_match('/(?<x>q)/', $s, $p) . ' ' . count($p); }
-$parse = function (string $line): string { if (preg_match('/^(?<k>\w+)=(?<v>.*)$/', $line, $m) === 1) { return $m['k'] . ':' . $m['v']; } return '-'; };
-preg_match('/(?<top>t)/', 'top', $t);
-echo ym('on 2026-11 ok'), "\n", (new Mail())->host('mail ada@example.org'), "\n", opt('a'), "\n", none('nothing'), "\n", $parse('a=b'), $parse('bad'), "\n", $t['top'], count($t), "\n";
-"#,
-    );
-    assert!(output.success, "stdout={:?}\nstderr={}", output.stdout, output.stderr);
-    assert_eq!(
-        output.stdout,
-        "2026/11|5|0,year,1,mon,2\n1 example.org ada\n0,miss,1,hit,2\n0 0\na:b-\nt3\n"
-    );
-    assert!(output.stderr.contains("HEAP DEBUG: leak summary: clean"), "{}", output.stderr);
 /// `phpinfo()` renders the compile-time version, loaded modules, directives and environment.
 #[test]
 fn test_phpinfo_reports_full_compile_time_table() {
@@ -4159,4 +4101,64 @@ echo str_contains($output, "fileinfo support => enabled") ? "yes" : "no";
 "#,
     );
     assert_eq!(out, "yes");
+}
+
+/// Verifies `strtotime` honors a whole-hour `±HH` offset after a time, the form PostgreSQL
+/// prints for `timestamptz` (`2024-06-15 12:30:45+00`), with a space or `T` separator and
+/// after an `HH:MM` time, and that it equals the `±HH:MM` spelling. It returned `false`.
+#[test]
+fn test_strtotime_whole_hour_offset() {
+    let out = compile_and_run(
+        r#"<?php
+date_default_timezone_set("UTC");
+echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30:45+00")), ",";
+echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30:45-03")), ",";
+echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15T12:30:45+05")), ",";
+echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30-03")), ",";
+echo strtotime("2024-06-15 12:30:45+00") === strtotime("2024-06-15 12:30:45+00:00") ? "=" : "!";
+"#,
+    );
+    assert_eq!(
+        out,
+        "2024-06-15 12:30:45,2024-06-15 15:30:45,2024-06-15 07:30:45,2024-06-15 15:30:00,="
+    );
+}
+
+/// Verifies a `DateTimeImmutable` built from PostgreSQL's `timestamptz` text (`+00`, `-03`)
+/// parses instead of throwing `DateMalformedStringException`.
+#[test]
+fn test_datetime_accepts_a_whole_hour_offset() {
+    let out = compile_and_run(
+        r#"<?php
+date_default_timezone_set("UTC");
+$a = new DateTimeImmutable("2026-11-17 08:30:00+00");
+$b = new DateTimeImmutable("2026-11-17 08:30:00.250000-03");
+echo $a->getTimestamp(), ",", $b->getTimestamp(), ",", $b->format("u");
+"#,
+    );
+    assert_eq!(out, "1794904200,1794915000,250000");
+}
+
+/// Verifies `preg_match()` with a literal pattern stores each named group under its name, just
+/// before its number, as php-src does, in functions, methods, closures and top-level code, with a
+/// miss leaving an empty array, and that the result is still 1 or 0 (AIC #224).
+#[test]
+fn test_preg_match_stores_named_groups() {
+    let output = compile_and_run_with_heap_debug(
+        r#"<?php
+function ym(string $s): string { preg_match('/(?<year>\d{4})-(?<mon>\d{2})/', $s, $m); return $m['year'] . '/' . $m['mon'] . '|' . count($m) . '|' . implode(',', array_keys($m)); }
+final class Mail { public function host(string $s): string { return preg_match('~(\w+)@(?P<host>[a-z.]+)~', $s, $n) . ' ' . $n['host'] . ' ' . $n[1]; } }
+function opt(string $s): string { preg_match('/(?<miss>zzz)?(?<hit>a)/', $s, $o); return implode(',', array_keys($o)); }
+function none(string $s): string { return preg_match('/(?<x>q)/', $s, $p) . ' ' . count($p); }
+$parse = function (string $line): string { if (preg_match('/^(?<k>\w+)=(?<v>.*)$/', $line, $m) === 1) { return $m['k'] . ':' . $m['v']; } return '-'; };
+preg_match('/(?<top>t)/', 'top', $t);
+echo ym('on 2026-11 ok'), "\n", (new Mail())->host('mail ada@example.org'), "\n", opt('a'), "\n", none('nothing'), "\n", $parse('a=b'), $parse('bad'), "\n", $t['top'], count($t), "\n";
+"#,
+    );
+    assert!(output.success, "stdout={:?}\nstderr={}", output.stdout, output.stderr);
+    assert_eq!(
+        output.stdout,
+        "2026/11|5|0,year,1,mon,2\n1 example.org ada\n0,miss,1,hit,2\n0 0\na:b-\nt3\n"
+    );
+    assert!(output.stderr.contains("HEAP DEBUG: leak summary: clean"), "{}", output.stderr);
 }

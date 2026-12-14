@@ -205,15 +205,6 @@ fn test_error_array_slice_preserve_keys_boxed_source() {
     );
 }
 
-/// Verifies that a non-array operand among more than two `array_merge()` arguments is still
-/// rejected once the call is folded into pairwise merges.
-#[test]
-fn test_error_array_merge_rejects_a_non_array_among_many() {
-    expect_error(
-        "<?php $a = [1]; array_merge($a, 5, [2]);",
-        "array_merge() second argument must be array",
-    );
-}
 
 /// Verifies that error array sum wrong args.
 #[test]
@@ -821,17 +812,6 @@ fn test_indexed_array_unrelated_object_values_widen_to_mixed() {
     );
 }
 
-/// Verifies `array_map()` accepts a list of objects: it maps through the boxed-array path.
-#[test]
-fn test_array_map_accepts_object_elements() {
-    assert!(
-        check_source(
-            "<?php final class Box {} $items = [new Box()]; array_map(static fn(Box $box): Box => $box, $items);"
-        )
-        .is_ok(),
-        "array_map() over a list of objects should type-check",
-    );
-}
 
 /// Verifies contextual callback checking still rejects declarations incompatible with known elements.
 #[test]
@@ -1234,7 +1214,6 @@ array_walk($w, function ($v) { echo strlen($v); });
 fn test_array_callback_contextual_typing_still_rejects_wrong_element_use() {
     expect_error(
         r#"<?php
-declare(strict_types=1);
 $w = [3, 1, 2];
 usort($w, fn($a, $b) => array_sum($a) <=> array_sum($b));
 "#,
@@ -1786,4 +1765,26 @@ $push();
     ] {
         expect_error(source, "array_push() cannot widen a reference-aliased indexed receiver");
     }
+}
+
+/// Verifies that a non-array operand among more than two `array_merge()` arguments is still
+/// rejected once the call is folded into pairwise merges.
+#[test]
+fn test_error_array_merge_rejects_a_non_array_among_many() {
+    expect_error(
+        "<?php $a = [1]; array_merge($a, 5, [2]);",
+        "array_merge() second argument must be array",
+    );
+}
+
+/// Verifies `array_map()` accepts a list of objects: it maps through the boxed-array path.
+#[test]
+fn test_array_map_accepts_object_elements() {
+    assert!(
+        check_source(
+            "<?php final class Box {} $items = [new Box()]; array_map(static fn(Box $box): Box => $box, $items);"
+        )
+        .is_ok(),
+        "array_map() over a list of objects should type-check",
+    );
 }

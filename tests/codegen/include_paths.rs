@@ -353,7 +353,7 @@ fn test_include_function_variant_keeps_error_when_call_does_not_respecialize() {
             ),
             (
                 "lib.php",
-                "<?php\ndeclare(strict_types=1);\nfunction describe_text($input) {\n    return strlen($input);\n}\n",
+                "<?php\nfunction describe_text($input) {\n    return strlen($input);\n}\n",
             ),
         ],
         "main.php",

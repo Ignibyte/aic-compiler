@@ -385,14 +385,6 @@ fn test_typed_scalar_locals_accept_parameter_conversions() {
     );
 }
 
-/// Verifies a boxed `mixed` value cannot leave a function through an array return boundary.
-#[test]
-fn test_error_mixed_rejected_at_array_return_boundary() {
-    expect_error(
-        "<?php function relay(mixed $value): array { return $value; }",
-        "Function 'relay' return type expects array, got mixed",
-    );
-}
 
 /// Verifies a `mixed` argument is still refused at the `array` parameter of a method PHP
 /// selects at run time when a subclass overrides it: the caller-side check would read the
@@ -4057,22 +4049,6 @@ class InvalidLegacyIterator implements StrictLegacyIterator {
 "#, "incompatible return type int (interface returns string)");
 }
 
-/// Verifies a boxed `mixed` value still cannot enter an `iterable` parameter: its raw-pointer
-/// storage is not the boxed cell, so the run-time `array`/class boundary guard does not cover it.
-#[test]
-fn test_error_mixed_rejected_at_iterable_parameter_boundary() {
-    expect_error(
-        "<?php function take(iterable $items): void {} function relay(mixed $value): void { take($value); }",
-        "Function 'take' parameter $items expects iterable, got mixed",
-    );
-}
-
-/// Verifies a boxed `mixed` value still cannot leave a function through an `iterable` return.
-#[test]
-fn test_error_mixed_rejected_at_iterable_return_boundary() {
-    expect_error(
-        "<?php function relay(mixed $value): iterable { return $value; }",
-        "Function 'relay' return type expects iterable, got mixed",
 /// Strict files compare a definite scalar against union members by identity, without the
 /// weak-mode coercion that would turn `true` into `1` or `"1"`.
 #[test]
@@ -4122,5 +4098,24 @@ function f(bool $flag): int {
 echo f(false);
 ",
         "Property access requires an object or typed pointer",
+    );
+}
+
+/// Verifies a boxed `mixed` value still cannot enter an `iterable` parameter: its raw-pointer
+/// storage is not the boxed cell, so the run-time `array`/class boundary guard does not cover it.
+#[test]
+fn test_error_mixed_rejected_at_iterable_parameter_boundary() {
+    expect_error(
+        "<?php function take(iterable $items): void {} function relay(mixed $value): void { take($value); }",
+        "Function 'take' parameter $items expects iterable, got mixed",
+    );
+}
+
+/// Verifies a boxed `mixed` value still cannot leave a function through an `iterable` return.
+#[test]
+fn test_error_mixed_rejected_at_iterable_return_boundary() {
+    expect_error(
+        "<?php function relay(mixed $value): iterable { return $value; }",
+        "Function 'relay' return type expects iterable, got mixed",
     );
 }

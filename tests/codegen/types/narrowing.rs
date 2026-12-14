@@ -819,6 +819,110 @@ echo S::get()->v;
     assert_eq!(out, "7");
 }
 
+/// A guard on a `readonly` property of `$this` survives a call: `$this->plugin->name()` inside
+/// `if ($this->plugin instanceof Sold)` cannot write `$this->plugin` again, and `$this` cannot
+/// be rebound, so a later `$this->plugin->count()` still reads it as `Sold`. Every call used to
+/// drop all property narrowings, and the second read failed with "Undefined method:
+/// Plugin::count".
+#[test]
+fn test_readonly_property_narrowing_survives_a_call() {
+    let out = compile_and_run(
+        r#"<?php
+interface Plugin { public function name(): string; }
+final readonly class Sold implements Plugin
+{
+    public function name(): string { return "sold"; }
+    public function count(): int { return 7; }
+}
+final readonly class Other implements Plugin { public function name(): string { return "other"; } }
+final readonly class Report
+{
+    public function __construct(private Plugin $plugin) {}
+    public function line(): string
+    {
+        if ($this->plugin instanceof Sold) {
+            return $this->plugin->name() . " " . $this->plugin->count();
+        }
+        return $this->plugin->name();
+    }
+}
+echo (new Report(new Sold()))->line(), "|", (new Report(new Other()))->line(), "\n";
+"#,
+    );
+    assert_eq!(out, "sold 7|other\n");
+}
+
+/// A compound guard whose later operand calls a builtin, a user function or a method keeps the
+/// earlier narrowing at runtime: `string|false` and `?string` locals are read as strings after
+/// the guard, on the early-return, throwing and `&&` body shapes. The checker used to reject
+/// each of these functions.
+#[test]
+fn test_compound_guard_with_a_calling_operand_narrows_at_runtime() {
+    let out = compile_and_run(
+        r#"<?php
+declare(strict_types=1);
+function take(string $path): string { return $path; }
+function directory(?string $path): string {
+    if ($path === null || !is_dir($path)) { return "no"; }
+    return take($path);
+}
+function resolve(string $path): string {
+    $resolved = realpath($path);
+    if ($resolved === false || !is_dir($resolved)) { throw new RuntimeException("invalid"); }
+    return take($resolved);
+}
+function configured(bool $set, string $value): string|false { return $set ? $value : false; }
+function preference(?string $directory, bool $set, string $value): string {
+    if ($directory === null) {
+        $configured = configured($set, $value);
+        if ($configured !== false && str_starts_with($configured, "/")) {
+            $directory = $configured;
+        } else {
+            $directory = "/fallback";
+        }
+    }
+    return $directory;
+}
+final class Rule { public function accepts(string $s): bool { return strlen($s) > 2; } }
+function ruled(string|false $value, Rule $rule): string {
+    if ($value !== false && $rule->accepts($value)) { return strtoupper($value); }
+    return "short";
+}
+echo directory(null), directory("/"), directory("/elephc-missing-directory"), "|";
+echo resolve("/"), "|";
+try { resolve("/elephc-missing-directory"); } catch (RuntimeException $e) { echo $e->getMessage(), "|"; }
+echo preference(null, true, "/configured"), preference(null, true, "relative"), preference(null, false, ""), preference("/explicit", true, "/x"), "|";
+echo ruled("abcd", new Rule()), ruled("a", new Rule()), ruled(false, new Rule()), "\n";
+"#,
+    );
+    assert_eq!(out, "no/no|/|invalid|/configured/fallback/fallback/explicit|ABCDshortshort\n");
+}
+
+/// Both arms assign the same object: tracking the `Void` entry must not add a null member when
+/// every path replaces it, or valid definite-assignment code would be refused (#2696).
+#[test]
+fn test_null_local_assigned_in_both_if_branches_keeps_the_object() {
+    let out = compile_and_run(
+        r#"<?php
+class BranchConn { public int $n = 0; }
+
+function f(bool $flag): int {
+    $c = null;
+    if ($flag) {
+        $c = new BranchConn();
+    } else {
+        $c = new BranchConn();
+    }
+    $c->n = 7;
+    return $c->n;
+}
+
+echo f(false), " ", f(true), "\n";
+"#,
+    );
+    assert_eq!(out, "7 7\n");
+}
+
 /// Verifies an early exit inside an `if` narrows only the paths through it: after the enclosing
 /// `if`, which either returned or never ran the inner guard, `$value` is `mixed` again.
 #[test]
@@ -1259,39 +1363,6 @@ var_dump(g([1], false, 0));
     assert!(err.contains("return type expects int|string"), "{err}");
 }
 
-/// A guard on a `readonly` property of `$this` survives a call: `$this->plugin->name()` inside
-/// `if ($this->plugin instanceof Sold)` cannot write `$this->plugin` again, and `$this` cannot
-/// be rebound, so a later `$this->plugin->count()` still reads it as `Sold`. Every call used to
-/// drop all property narrowings, and the second read failed with "Undefined method:
-/// Plugin::count".
-#[test]
-fn test_readonly_property_narrowing_survives_a_call() {
-    let out = compile_and_run(
-        r#"<?php
-interface Plugin { public function name(): string; }
-final readonly class Sold implements Plugin
-{
-    public function name(): string { return "sold"; }
-    public function count(): int { return 7; }
-}
-final readonly class Other implements Plugin { public function name(): string { return "other"; } }
-final readonly class Report
-{
-    public function __construct(private Plugin $plugin) {}
-    public function line(): string
-    {
-        if ($this->plugin instanceof Sold) {
-            return $this->plugin->name() . " " . $this->plugin->count();
-        }
-        return $this->plugin->name();
-    }
-}
-echo (new Report(new Sold()))->line(), "|", (new Report(new Other()))->line(), "\n";
-"#,
-    );
-    assert_eq!(out, "sold 7|other\n");
-}
-
 /// Verifies `$x === null || !f($x)` keeps the left guard's non-null type past an early return
 /// when `f` takes `$x` by value: the call cannot rebind the caller's local.
 #[test]
@@ -1372,73 +1443,4 @@ echo $page->count('/'), "|", $page->count('/x'), "\n";
 "#,
     );
     assert_eq!(out, "1|3\n");
-/// A compound guard whose later operand calls a builtin, a user function or a method keeps the
-/// earlier narrowing at runtime: `string|false` and `?string` locals are read as strings after
-/// the guard, on the early-return, throwing and `&&` body shapes. The checker used to reject
-/// each of these functions.
-#[test]
-fn test_compound_guard_with_a_calling_operand_narrows_at_runtime() {
-    let out = compile_and_run(
-        r#"<?php
-declare(strict_types=1);
-function take(string $path): string { return $path; }
-function directory(?string $path): string {
-    if ($path === null || !is_dir($path)) { return "no"; }
-    return take($path);
-}
-function resolve(string $path): string {
-    $resolved = realpath($path);
-    if ($resolved === false || !is_dir($resolved)) { throw new RuntimeException("invalid"); }
-    return take($resolved);
-}
-function configured(bool $set, string $value): string|false { return $set ? $value : false; }
-function preference(?string $directory, bool $set, string $value): string {
-    if ($directory === null) {
-        $configured = configured($set, $value);
-        if ($configured !== false && str_starts_with($configured, "/")) {
-            $directory = $configured;
-        } else {
-            $directory = "/fallback";
-        }
-    }
-    return $directory;
-}
-final class Rule { public function accepts(string $s): bool { return strlen($s) > 2; } }
-function ruled(string|false $value, Rule $rule): string {
-    if ($value !== false && $rule->accepts($value)) { return strtoupper($value); }
-    return "short";
-}
-echo directory(null), directory("/"), directory("/elephc-missing-directory"), "|";
-echo resolve("/"), "|";
-try { resolve("/elephc-missing-directory"); } catch (RuntimeException $e) { echo $e->getMessage(), "|"; }
-echo preference(null, true, "/configured"), preference(null, true, "relative"), preference(null, false, ""), preference("/explicit", true, "/x"), "|";
-echo ruled("abcd", new Rule()), ruled("a", new Rule()), ruled(false, new Rule()), "\n";
-"#,
-    );
-    assert_eq!(out, "no/no|/|invalid|/configured/fallback/fallback/explicit|ABCDshortshort\n");
-}
-
-/// Both arms assign the same object: tracking the `Void` entry must not add a null member when
-/// every path replaces it, or valid definite-assignment code would be refused (#2696).
-#[test]
-fn test_null_local_assigned_in_both_if_branches_keeps_the_object() {
-    let out = compile_and_run(
-        r#"<?php
-class BranchConn { public int $n = 0; }
-
-function f(bool $flag): int {
-    $c = null;
-    if ($flag) {
-        $c = new BranchConn();
-    } else {
-        $c = new BranchConn();
-    }
-    $c->n = 7;
-    return $c->n;
-}
-
-echo f(false), " ", f(true), "\n";
-"#,
-    );
-    assert_eq!(out, "7 7\n");
 }
