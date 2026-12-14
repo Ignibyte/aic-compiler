@@ -368,6 +368,15 @@ fn test_error_microtime_wrong_args() {
     );
 }
 
+/// Verifies `phpinfo()` uses PHP's `expects at most` wording with the received count.
+#[test]
+fn test_error_phpinfo_wrong_args() {
+    expect_error(
+        "<?php phpinfo(1, 2);",
+        "phpinfo() expects at most 1 argument, 2 given",
+    );
+}
+
 /// Verifies that `sleep()` with no arguments yields a wrong-args diagnostic.
 #[test]
 fn test_error_sleep_wrong_args() {
@@ -908,15 +917,6 @@ fn test_error_constant_undefined_name() {
     expect_error("<?php echo constant(\"NOPE\");", "Undefined constant: NOPE");
 }
 
-/// Verifies `constant()` rejects a runtime-computed name in AOT mode.
-#[test]
-fn test_error_constant_dynamic_name() {
-    expect_error(
-        "<?php define(\"FOO\", 1); $n = \"FOO\"; echo constant($n);",
-        "constant() first argument must be a string literal in AOT mode",
-    );
-}
-
 /// Verifies `constant()` rejects a class-constant name.
 #[test]
 fn test_error_constant_class_constant_name() {
@@ -1089,4 +1089,43 @@ fn test_error_regex_capture_retyping_raw_reference_payload() {
                 "regex capture output cannot retype a native reference");
         }
     }
+}
+
+expect_builtin_arity_error!(
+    test_error_proc_open_wrong_args,
+    "<?php proc_open('true', []);",
+    "proc_open() takes 3 to 6 arguments"
+);
+
+expect_builtin_arity_error!(
+    test_error_proc_close_wrong_args,
+    "<?php proc_close();",
+    "proc_close() takes exactly 1 argument"
+);
+
+expect_builtin_arity_error!(
+    test_error_proc_get_status_wrong_args,
+    "<?php proc_get_status();",
+    "proc_get_status() takes exactly 1 argument"
+);
+
+expect_builtin_arity_error!(
+    test_error_proc_nice_wrong_args,
+    "<?php proc_nice();",
+    "proc_nice() takes exactly 1 argument"
+);
+
+expect_builtin_arity_error!(
+    test_error_proc_terminate_wrong_args,
+    "<?php proc_terminate();",
+    "proc_terminate() takes 1 or 2 arguments"
+);
+
+/// Verifies `proc_open()` needs a plain variable for its write-only `$pipes` output.
+#[test]
+fn test_error_proc_open_pipes_must_be_variable() {
+    expect_error(
+        "<?php $all = []; proc_open('true', [], $all[0]);",
+        "proc_open() parameter $pipes must be passed a variable",
+    );
 }

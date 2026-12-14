@@ -16,24 +16,30 @@ pub mod semantics;
 pub mod spec;
 pub mod registry;
 pub mod docs;
-mod convert;
+pub(crate) mod convert;
 mod requirements;
 mod array;
 pub(crate) use array::array_merge::takes_indexed_fast_path as array_merge_takes_indexed_fast_path;
 pub(crate) use array::array_merge::returns_boxed_array as array_merge_returns_boxed_array;
 mod callables;
 mod curl;
+mod intl;
 mod io;
 pub(crate) mod mbstring;
 mod mbstring_callback;
 mod string;
 mod math;
 pub(crate) mod gmp;
+pub(crate) mod sodium;
 mod spl;
 mod pointers;
-mod system;
+pub(crate) mod proc;
+pub(crate) mod system;
 pub(crate) use system::preg_match::{
+    capture_output_type as preg_capture_output_type,
+    is_capture_matrix as is_preg_capture_matrix,
     passes_parameter_from as preg_passes_parameter_from,
+    preg_match_uses_boxed_capture,
     uses_extended_capture as preg_match_uses_extended_capture,
 };
 mod types;

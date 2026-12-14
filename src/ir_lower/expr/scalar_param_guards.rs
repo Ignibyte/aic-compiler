@@ -11,6 +11,8 @@
 //!
 //! Key details:
 //! - Only boxed `mixed`/union storage is checked; a statically typed argument emits nothing.
+//!   The one exception is an array at a site the checker recorded: it is boxed first, so the
+//!   check refuses it (`box_recorded_array_argument`).
 //! - The check is one `Op::ScalarParamGuard` (no new basic block): codegen keeps the tag test
 //!   inline and the `TypeError` construction in the function's out-of-line cold section. For
 //!   `int`/`float` it also yields the converted value (PHP's numeric-string and float rules).
@@ -196,12 +198,15 @@ pub(super) fn method_guard_description(
     let class_name = class_name.trim_start_matches('\\');
     let key = crate::names::php_symbol_key(method);
     let declaring = ctx.classes.get(class_name).and_then(|info| {
-        let implementations = if is_static {
-            &info.static_method_impl_classes
+        // `is_static` describes the call form, not the method: `parent::m()` and `self::m()`
+        // reach instance methods through the static form, so the other table is consulted
+        // before the receiver class is taken for the declaring one.
+        let (form, other) = if is_static {
+            (&info.static_method_impl_classes, &info.method_impl_classes)
         } else {
-            &info.method_impl_classes
+            (&info.method_impl_classes, &info.static_method_impl_classes)
         };
-        implementations.get(&key)
+        form.get(&key).or_else(|| other.get(&key))
     });
     let declaring = declaring.map(String::as_str).unwrap_or(class_name);
     let spelled = ctx.classes.get(declaring)
@@ -244,9 +249,17 @@ pub(super) fn guarded_scalar_param(
         return None;
     }
     let declared = crate::types::param_binding::runtime_scalar_guard_param(sig, index)?;
+    if matches!(declared, PhpType::Union(_)) {
+        // Scalar unions use the multi-member guard in call argument coercion, not the
+        // single-scalar conversion instruction.
+        return None;
+    }
     // The check uses the signature lowering resolved from the receiver's static class, but PHP
-    // binds the method the object selects at run time: an override may accept more.
-    if !overrides_keep_scalar_param(ctx, description, index, declared) {
+    // binds the method the object selects at run time: an override may accept more. A call
+    // bound without virtual dispatch (`new C(...)`, `parent::m()`) runs that very signature.
+    let exact_binding = ctx.exact_binding_call_site.is_some()
+        && ctx.exact_binding_call_site == ctx.call_site_span;
+    if !exact_binding && !overrides_keep_scalar_param(ctx, description, index, declared) {
         return None;
     }
     if !matches!(
@@ -267,6 +280,42 @@ pub(super) fn guarded_scalar_param(
         GuardSource::Skip => false,
     };
     needed.then(|| declared.clone())
+}
+
+/// Boxes an argument lowering knows to be an array when the checker recorded it for a runtime
+/// scalar check, so that check runs and refuses it.
+///
+/// The checker types a local by everything stored into it on the paths that reach a join, while
+/// lowering types each copy of the code after the join from the arm it was sunk into. An
+/// argument the checker saw as `mixed` can therefore arrive here as a concrete array, on the
+/// path where no other store ran: `$m = [1]; if ($c) { $m = $v; } f($m);` with a `string`
+/// parameter. A statically typed argument emits no guard, so the array pointer used to be
+/// passed as the declared scalar, and the callee read the array header as its value.
+pub(super) fn box_recorded_array_argument(
+    ctx: &mut LoweringContext<'_, '_>,
+    sig: &FunctionSig,
+    index: usize,
+    value: LoweredValue,
+    arg: &Expr,
+) -> LoweredValue {
+    let is_array = matches!(value.ir_type, IrType::Heap(IrHeapKind::Array | IrHeapKind::Hash));
+    if !is_array || ctx.call_description.is_none() || !ctx.scalar_guard_arg_sites.contains(&arg.span) {
+        return value;
+    }
+    match crate::types::param_binding::runtime_scalar_guard_param(sig, index) {
+        Some(declared) if !matches!(declared, PhpType::Union(_)) => {
+            ctx.box_value_as_mixed(value, PhpType::Mixed, Some(arg.span))
+        }
+        _ => value,
+    }
+}
+
+/// Returns whether `description` (`Class::method`) names a method of a class the compiler
+/// injects as PHP-internal (`Exception`, SPL), whose `TypeError` ends at "given" in PHP.
+pub(super) fn is_internal_class_callee(ctx: &LoweringContext<'_, '_>, description: &str) -> bool {
+    description
+        .rsplit_once("::")
+        .is_some_and(|(class, _)| ctx.classes.get(class).is_some_and(|info| info.is_internal))
 }
 
 /// Returns whether `description` (`Class::method`) names a method of an internal URI class.
@@ -361,7 +410,8 @@ pub(super) fn guard_scalar_param(
     let callable = ctx.call_description.clone().unwrap_or_default();
     let source_path = ctx.source_path().unwrap_or("unknown").to_string();
     // PHP's "called in" names the line where the call starts, not the argument's line. An
-    // internal method's refusal (a URI method under `strict_types=1`) has no such suffix.
+    // internal method's refusal (`Exception::__construct()`, a URI method under
+    // `strict_types=1`) has no such suffix.
     let line = ctx.call_site_span.map_or(span.line, |call| call.line);
     let prefix = format!(
         "{}(): Argument #{argument} (${}) must be of type {}, ",
@@ -369,7 +419,7 @@ pub(super) fn guard_scalar_param(
         sig.params[index].0,
         crate::types::diagnostic_names::php_type_name(&declared),
     );
-    let suffix = if is_internal_uri_callee(&callable) {
+    let suffix = if is_internal_uri_callee(&callable) || is_internal_class_callee(ctx, &callable) {
         " given".to_string()
     } else {
         format!(" given, called in {source_path} on line {line}")
@@ -382,7 +432,9 @@ pub(super) fn guard_scalar_param(
     };
     emit_scalar_guard(
         ctx, value, &declared, &prefix, &suffix, span,
-        ScalarGuardEmit { release_on_refusal, also_release: also_release.to_vec(), diagnostic_span },
+        ScalarGuardEmit {
+            release_on_refusal, also_release: also_release.to_vec(), diagnostic_span, complete: false,
+        },
     )
 }
 
@@ -395,6 +447,9 @@ pub(crate) struct ScalarGuardEmit {
     pub(crate) also_release: Vec<crate::ir::ValueId>,
     /// The span the instruction's diagnostics (the int precision deprecation) report.
     pub(crate) diagnostic_span: Span,
+    /// `prefix` is the whole refusal message, thrown without the refused value's type name
+    /// (a declared scalar local's `Typed local $t expects int`).
+    pub(crate) complete: bool,
 }
 
 /// Emits one `Op::ScalarParamGuard` checking `value` against the declared scalar `declared`
@@ -428,10 +483,11 @@ pub(crate) fn emit_scalar_guard(
     }
     releases.extend(options.also_release.iter().copied());
     let release = if releases.is_empty() { "" } else { "r" };
+    let complete = if options.complete { "c" } else { "" };
     // Operand 0 is the checked value; with the `r` flag the rest are released on refusal.
     let mut guard_operands = vec![value.value];
     guard_operands.extend(releases);
-    let encoded = format!("{mode}{release}\u{1f}{prefix}\u{1f}{suffix}");
+    let encoded = format!("{mode}{release}{complete}\u{1f}{prefix}\u{1f}{suffix}");
     let data = ctx.intern_string(&encoded);
     if matches!(declared, PhpType::Int | PhpType::Float) {
         let converted = ctx.emit_value(

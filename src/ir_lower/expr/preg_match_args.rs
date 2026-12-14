@@ -7,14 +7,18 @@
 //! - `crate::ir_lower::expr::array_builtin_args::lower_builtin_call_args()`.
 //!
 //! Key details:
-//! - `uses_extended_capture()` is the single source-level predicate: when `$flags` or
-//!   `$offset` is passed, `$matches` is `array<mixed>` and the call carries all five
-//!   operands; otherwise it is `array<string>` and the call carries at most three.
+//! - `preg_match_uses_boxed_capture()` is the single source-level predicate for
+//!   `preg_match()`: when `$flags` or `$offset` is passed, or `$matches` is captured from a
+//!   pattern that may report a `(*MARK:name)`, `$matches` is `array<mixed>` and the call
+//!   carries all five operands (padded with PHP's `0` defaults); otherwise it is
+//!   `array<string>` and the call carries at most three.
 //! - Named-argument planning may materialize the `$flags`/`$offset` defaults for a call
 //!   that never passed them; those trailing constants are dropped here. A spread that
 //!   selected the extended form but supplied fewer operands is padded with PHP's `0`
 //!   defaults.
-//! - A `preg_match_all()` that never passed `$offset` drops a materialized default so
+//! - `preg_match_all()` follows `uses_extended_capture()`: the three-operand form is the typed
+//!   `array<array<string>>` capture, and a call that passes `$flags` or `$offset` always
+//!   carries `$flags`. One that never passed `$offset` drops a materialized default so
 //!   count-only calls keep the count helper.
 
 use super::*;
@@ -26,20 +30,29 @@ pub(super) fn normalize_operands(
     args: &[Expr],
     mut operands: Vec<crate::ir::ValueId>,
 ) -> Vec<crate::ir::ValueId> {
+    let span = args.first().map_or_else(Span::dummy, |arg| arg.span);
     if canonical == "preg_match_all" {
+        let extended = crate::builtins::preg_match_uses_extended_capture(args);
+        if !extended {
+            operands.truncate(3);
+            return operands;
+        }
         if !crate::builtins::preg_passes_parameter_from(args, &["offset"], 4) {
             operands.truncate(4);
+        }
+        if operands.len() == 3 {
+            // The backend reads a three-operand call as the typed capture form.
+            operands.push(const_zero(ctx, span));
         }
         return operands;
     }
     if canonical != "preg_match" || operands.len() < 2 {
         return operands;
     }
-    if !crate::builtins::preg_match_uses_extended_capture(args) {
+    if !crate::builtins::preg_match_uses_boxed_capture(args) {
         operands.truncate(3);
         return operands;
     }
-    let span = args.first().map_or_else(Span::dummy, |arg| arg.span);
     if operands.len() == 2 {
         let matches = ctx
             .builder
@@ -57,20 +70,23 @@ pub(super) fn normalize_operands(
         operands.push(matches);
     }
     while operands.len() < 5 {
-        let zero = ctx
-            .builder
-            .emit_with_effects(
-                Op::ConstI64,
-                Vec::new(),
-                Some(Immediate::I64(0)),
-                IrType::I64,
-                PhpType::Int,
-                Ownership::NonHeap,
-                Op::ConstI64.default_effects(),
-                Some(span),
-            )
-            .expect("const_i64 produces a value");
-        operands.push(zero);
+        operands.push(const_zero(ctx, span));
     }
     operands
+}
+
+/// Emits the integer `0` PHP uses for an omitted `$flags` or `$offset`.
+fn const_zero(ctx: &mut LoweringContext<'_, '_>, span: Span) -> crate::ir::ValueId {
+    ctx.builder
+        .emit_with_effects(
+            Op::ConstI64,
+            Vec::new(),
+            Some(Immediate::I64(0)),
+            IrType::I64,
+            PhpType::Int,
+            Ownership::NonHeap,
+            Op::ConstI64.default_effects(),
+            Some(span),
+        )
+        .expect("const_i64 produces a value")
 }

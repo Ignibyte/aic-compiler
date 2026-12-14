@@ -123,7 +123,9 @@ pub fn compute(
         let helpers = crate::builtins::xml::prelude_helpers_for(&key)
             .iter()
             .copied()
-            .chain(crate::builtins::gmp::prelude_helpers_for(&key));
+            .chain(crate::builtins::gmp::prelude_helpers_for(&key))
+            .chain(crate::builtins::sodium::prelude_helpers_for(&key))
+            .chain(crate::builtins::system::prelude_helpers_for(&key).iter().copied());
         for helper in helpers {
             let helper = php_symbol_key(helper);
             state.reach.functions.insert(helper.clone());
@@ -684,6 +686,9 @@ impl GraphState {
             let behavioral = self.behavioral.instantiated_classes.contains(&class);
             let checker_magic: Vec<_> = self.checker_methods_by_class.get(&class)
                 .into_iter().flatten()
+                .filter(|((method, _), owner)| {
+                    !is_synthetic_datetime_debug_info(owner, method)
+                })
                 .filter_map(|((method, is_static), owner)| {
                     is_magic_method(method).then(|| (
                         (class.clone(), method.clone(), *is_static),
@@ -709,7 +714,10 @@ impl GraphState {
                     break;
                 };
                 for (method, is_static) in node.methods.keys() {
-                    if is_magic_method(method) && found_methods.insert(method.clone()) {
+                    if is_magic_method(method)
+                        && !is_synthetic_datetime_debug_info(&owner, method)
+                        && found_methods.insert(method.clone())
+                    {
                         let owner_method = (owner.clone(), method.clone(), *is_static);
                         let visible_method = (class.clone(), method.clone(), *is_static);
                         self.reach.methods.insert(owner_method.clone());
@@ -1037,6 +1045,19 @@ impl GraphState {
             + usize::from(self.reach.hazards.dynamic_class)
             + usize::from(self.reach.hazards.literal_eval)
     }
+}
+
+/// Returns whether this is DateTime's compiler-injected `__debugInfo` projection.
+///
+/// The projection is called through `_class_debuginfo_ptrs`, whose EIR lowering is forced
+/// independently of AST reachability. Seeding it as a magic hook here only perturbs the
+/// fixed-point order and pulls unrelated prelude bodies (PDO's iterator graph) into the
+/// behavioral set.
+fn is_synthetic_datetime_debug_info(owner: &str, method: &str) -> bool {
+    matches!(
+        php_symbol_key(owner).as_str(),
+        "datetime" | "datetimeimmutable"
+    ) && php_symbol_key(method) == "__debuginfo"
 }
 
 /// Returns whether an instantiated class must retain the declared PHP magic method.

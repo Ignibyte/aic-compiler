@@ -14,7 +14,7 @@ use crate::codegen::emit::Emitter;
 use crate::codegen::{emit_box_current_owned_value_as_mixed, emit_box_current_value_as_mixed};
 use crate::codegen::platform::Arch;
 use crate::codegen::{CodegenIrError, Result};
-use crate::ir::{Immediate, Instruction, LocalSlotId, Op, ValueDef, ValueId};
+use crate::ir::{Immediate, Instruction, IrHeapKind, IrType, LocalSlotId, Op, ValueDef, ValueId};
 use crate::names::php_symbol_key;
 use crate::types::{ClassInfo, PhpType};
 
@@ -1011,7 +1011,26 @@ pub(crate) fn lower_is_resource(ctx: &mut FunctionContext<'_>, inst: &Instructio
     let value = expect_operand(inst, 0)?;
     match ctx.raw_value_php_type(value)? {
         PhpType::Resource(_) => emit_bool_result(ctx, true),
-        PhpType::Mixed | PhpType::Union(_) => predicates::emit_mixed_tag_eq(ctx, value, 9)?,
+        ty if ty.codegen_repr() == PhpType::Mixed
+            && matches!(ctx.value_ir_type(value)?, IrType::Heap(IrHeapKind::Mixed | IrHeapKind::Union)) => {
+            ctx.load_value_to_result(value)?;
+            abi::emit_call_label(ctx.emitter, "__rt_mixed_unbox");
+            match ctx.emitter.target.arch {
+                Arch::AArch64 => {
+                    ctx.emitter.instruction("cmp x0, #9");                      // a live resource must have the resource tag
+                    ctx.emitter.instruction("cset x0, eq");                     // normalize the tag predicate to a boolean
+                    ctx.emitter.instruction("bic x0, x0, x1, lsr #63");         // negative payloads belong to explicitly closed resources
+                }
+                Arch::X86_64 => {
+                    ctx.emitter.instruction("cmp rax, 9");                      // a live resource must have the resource tag
+                    ctx.emitter.instruction("sete al");                         // record whether this is a resource
+                    ctx.emitter.instruction("test rdi, rdi");                   // closed resource payloads carry a negative display id
+                    ctx.emitter.instruction("setns r10b");                      // identify the open handle
+                    ctx.emitter.instruction("and al, r10b");                    // combine the tag and ownership state
+                    ctx.emitter.instruction("movzx rax, al");                   // return a canonical PHP boolean
+                }
+            }
+        }
         _ => emit_bool_result(ctx, false),
     }
     store_if_result(ctx, inst)
@@ -1157,7 +1176,7 @@ pub(crate) fn lower_get_resource_id(
 ) -> Result<()> {
     super::ensure_arg_count(inst, "get_resource_id", 1)?;
     let value = expect_operand(inst, 0)?;
-    super::io::load_stream_fd_to_result(ctx, value, "get_resource_id")?;
+    super::io::load_any_resource_payload_to_result(ctx, value, "get_resource_id")?;
     emit_resource_display_id_to_int(ctx);
     store_if_result(ctx, inst)
 }
@@ -1168,7 +1187,7 @@ fn emit_no_arg_class_name_lookup(ctx: &mut FunctionContext<'_>, name: &str) {
     let result = if name == "get_parent_class" {
         parent_of(ctx, class_name)
     } else {
-        class_name.to_string()
+        crate::types::visible_class_name(&ctx.module.class_infos, class_name).to_string()
     };
     emit_string_result(ctx, result.as_bytes());
 }
@@ -1728,9 +1747,10 @@ fn class_interfaces_contain(
     target_key: &str,
 ) -> bool {
     lookup_class(ctx, object_class).is_some_and(|info| {
-        info.interfaces
-            .iter()
-            .any(|name| php_symbol_key(name.trim_start_matches('\\')) == target_key)
+        info.interfaces.iter().any(|name| {
+            elephc_builtin_contract::interface_is_php_visible(object_class, name)
+                && php_symbol_key(name.trim_start_matches('\\')) == target_key
+        })
     })
 }
 
@@ -1835,6 +1855,9 @@ fn emit_string_array_fill_x86_64(ctx: &mut FunctionContext<'_>, names: &[String]
 }
 
 /// Looks up a class by PHP-style case-insensitive name.
+///
+/// The written name of a PHPDoc template resolves to the instantiation that owns it
+/// (`ClassInfo::owns_php_name`) when no class is compiled under that name.
 fn lookup_class<'a>(ctx: &'a FunctionContext<'_>, name: &str) -> Option<&'a ClassInfo> {
     let clean = name.trim_start_matches('\\');
     let key = php_symbol_key(clean);
@@ -1842,6 +1865,12 @@ fn lookup_class<'a>(ctx: &'a FunctionContext<'_>, name: &str) -> Option<&'a Clas
         .class_infos
         .iter()
         .find(|(candidate, _)| php_symbol_key(candidate.trim_start_matches('\\')) == key)
+        .or_else(|| {
+            ctx.module.class_infos.iter().find(|(_, info)| {
+                info.owns_php_name
+                    && info.php_name.as_deref().is_some_and(|php_name| php_symbol_key(php_name) == key)
+            })
+        })
         .map(|(_, info)| info)
 }
 
@@ -1861,13 +1890,19 @@ fn parent_of(ctx: &FunctionContext<'_>, class_name: &str) -> String {
     ctx.module
         .class_infos
         .get(class_name.trim_start_matches('\\'))
-        .and_then(|info| info.parent.clone())
+        .and_then(|info| info.parent.as_deref())
+        .map(|parent| crate::types::visible_class_name(&ctx.module.class_infos, parent).to_string())
         .unwrap_or_default()
 }
 
 /// Returns a known class's parent, distinguishing parentless from invalid names.
 fn parent_of_existing(ctx: &FunctionContext<'_>, class_name: &str) -> Option<String> {
-    lookup_class(ctx, class_name).map(|info| info.parent.clone().unwrap_or_default())
+    lookup_class(ctx, class_name).map(|info| {
+        info.parent
+            .as_deref()
+            .map(|parent| crate::types::visible_class_name(&ctx.module.class_infos, parent).to_string())
+            .unwrap_or_default()
+    })
 }
 
 /// Returns a string literal value defined by a `ConstStr` operand.

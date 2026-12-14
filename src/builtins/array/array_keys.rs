@@ -14,13 +14,11 @@
 //!   A check hook is required because the return type depends on the inferred
 //!   argument type, which the `builtin!` `returns:` field cannot express.
 //! - A `Mixed` argument (an array read out of a `mixed`-typed value: a builtin/prelude return,
-//!   `json_decode()`, an index read on a `mixed` container) is ACCEPTED and yields
-//!   `Array<Mixed>`, because the runtime key kind is only known once the box is opened. This
-//!   matches `count()`, which has always accepted `Mixed`. The backend unboxes and dispatches
-//!   on the runtime tag, raising PHP's `TypeError` when the box does not hold an array.
-//!   A union with an array member (`array|false`, a builtin's or an inferred return) lowers as
-//!   the same boxed cell and is accepted the same way, as `array_values()`, `array_flip()` and
-//!   `in_array()` accept it; a union with no array member stays a compile error.
+//!   `json_decode()`, an index read on a `mixed` container) or a union such as the
+//!   `array|false` returned by `curl_version()` is ACCEPTED and yields `Array<Mixed>`, because
+//!   the runtime key kind is only known once the box is opened. This matches `count()`, which
+//!   has always accepted `Mixed`. The backend unboxes and dispatches on the runtime tag,
+//!   raising PHP's `TypeError` when the box does not hold an array.
 //! - EIR resolves key storage from its actual operand after reference/call coercions.
 //!   Boxed receivers and promotable Mixed-element arrays need boxed int-or-string keys.
 //! - Arity (exactly 1 argument) is validated by the registry's `check_arity` before
@@ -31,7 +29,6 @@ use crate::builtins::semantics::{
     runtime_fn_semantics, BuiltinResultType, BuiltinSemanticInput, BuiltinSemantics,
 };
 use crate::errors::CompileError;
-use crate::types::checker::builtins::arrays::boxed_value_may_hold_array;
 use crate::types::PhpType;
 
 builtin! {
@@ -97,7 +94,7 @@ fn check(cx: &mut BuiltinCheckCtx) -> Result<PhpType, CompileError> {
             Ok(PhpType::Array(Box::new(PhpType::Mixed)))
         }
         PhpType::AssocArray { key, .. } => Ok(PhpType::Array(key)),
-        _ if boxed_value_may_hold_array(&ty) => Ok(PhpType::Array(Box::new(PhpType::Mixed))),
+        PhpType::Mixed | PhpType::Union(_) => Ok(PhpType::Array(Box::new(PhpType::Mixed))),
         _ => Err(CompileError::new(
             cx.span,
             "array_keys() argument must be array",

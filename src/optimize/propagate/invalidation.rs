@@ -185,12 +185,23 @@ pub(crate) fn expr_invalidation(expr: &Expr) -> Invalidation {
                     .union(expr_invalidation(value))
             })
         }
-        ExprKind::ArrayLiteralMixed(entries) => entries
-            .iter()
-            .flat_map(|entry| entry.exprs())
-            .fold(Invalidation::none(), |acc, expr| {
-                acc.union(expr_invalidation(expr))
-            }),
+        ExprKind::ArrayLiteralMixed(entries) => {
+            let mut invalidation = Invalidation::none();
+            for entry in entries {
+                if let Some(value) = entry.reference_value() {
+                    // `[&$x]` exposes `$x` as a reference; later writes through either side
+                    // invalidate every propagated fact about it.
+                    if let ExprKind::Variable(name) = &value.kind {
+                        mark_reference_volatile(name);
+                        invalidation.add(name);
+                    }
+                }
+                for expr in entry.exprs() {
+                    invalidation = invalidation.union(expr_invalidation(expr));
+                }
+            }
+            invalidation
+        }
         ExprKind::Match {
             subject,
             arms,
@@ -720,7 +731,27 @@ pub(crate) fn stmt_invalidation(stmt: &Stmt) -> Invalidation {
             array,
             index,
             value,
+        } if array == "GLOBALS" => {
+            // `$GLOBALS['name'] = …` writes the program-global `name` through the global
+            // table (the lowering routes it to `StoreGlobal`), so every propagated binding —
+            // the named global included — must be dropped here.
+            expr_invalidation(index).union(expr_invalidation(value)).union(Invalidation::All)
+        }
+        StmtKind::ArrayAssign {
+            array,
+            index,
+            value,
         } => {
+            if array == "GLOBALS" {
+                return match &index.kind {
+                    ExprKind::StringLiteral(name) => {
+                        let mut inv = expr_invalidation(index).union(expr_invalidation(value));
+                        inv.add(name);
+                        inv
+                    }
+                    _ => Invalidation::All,
+                };
+            }
             let mut inv = expr_invalidation(index).union(expr_invalidation(value));
             inv.add(array);
             inv

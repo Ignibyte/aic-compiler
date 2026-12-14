@@ -527,6 +527,15 @@ pub fn e_instanceof(value: Expr, class_name: &str) -> Expr {
     )
 }
 
+/// `@value`, PHP's error-suppression operator.
+///
+/// The prelude uses it where php's own engine performs an operation that must never surface a
+/// diagnostic — the session module's cookie and cache-header emission, which php silently skips
+/// once the response has started instead of warning like a user `header()` call would.
+pub fn e_suppress(value: Expr) -> Expr {
+    Expr::new(ExprKind::ErrorSuppress(Box::new(value)), Span::dummy())
+}
+
 /// `-value`, the unary minus.
 ///
 /// A NEGATIVE LITERAL IS THIS TOO. The parser does NOT fold `-3` into `IntLiteral(-3)`; it
@@ -2202,7 +2211,9 @@ fn audit_stmt(stmt: &Stmt, out: &mut Vec<String>) {
             }
         }
         // Extern declarations carry types and no expressions; `global` has no calls.
-        StmtKind::ExternFunctionDecl { .. } | StmtKind::Global { .. } => {}
+        StmtKind::ExternFunctionDecl { .. }
+        | StmtKind::ExternGlobalDecl { .. }
+        | StmtKind::Global { .. } => {}
         other => panic!(
             "synthetic_class::called_function_names met an unmodelled statement: {}",
             format!("{:?}", other).chars().take(120).collect::<String>()

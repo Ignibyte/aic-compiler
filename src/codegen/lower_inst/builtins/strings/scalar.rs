@@ -237,9 +237,11 @@ pub(super) fn load_as_float(ctx: &mut FunctionContext<'_>, value: ValueId, name:
             abi::emit_int_result_to_float_result(ctx.emitter);
             Ok(())
         }
-        // An element of an untyped array, or `$list[$i] ?? 0`, arrives boxed.
+        // A boxed value is cast at run time, as `(float)` casts it: a `mixed` parameter, an
+        // element of a mixed array, or a by-reference output such as `similar_text()`'s
+        // `$percent` reaches a float parameter this way.
         PhpType::Mixed | PhpType::Union(_) => {
-            load_value_to_first_int_arg(ctx, value)?;
+            crate::codegen::lower_inst::call_operands::load_value_to_first_int_arg(ctx, value)?;
             abi::emit_call_label(ctx.emitter, "__rt_mixed_cast_float");
             Ok(())
         }

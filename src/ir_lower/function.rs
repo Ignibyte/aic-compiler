@@ -36,6 +36,8 @@ mod closure_defaults;
 pub(crate) use crate::types::deferred_defaults::contains_deferred_error;
 mod object_comparisons;
 pub(super) use object_comparisons::lower_object_comparison_dispatch;
+mod user_wrapper_context;
+pub(super) use user_wrapper_context::lower_user_wrapper_context_dispatch;
 pub(crate) use builtin_wrappers::{lower_array_merge_callable, lower_boxed_usort_callable, lower_prepared_builtin_callable};
 mod interface_adapters;
 pub(crate) use interface_adapters::lower_optional_interface_adapters;
@@ -66,7 +68,7 @@ struct RecursiveClosureBinding {
     return_alias: ReturnArgAlias,
 }
 
-/// Lowers the top-level statement list as the synthetic `main` EIR function.
+/// Lowers the top-level statement list as the synthetic `{main}` EIR function.
 pub(crate) fn lower_main(
     program: &Program,
     module: &mut Module,
@@ -75,7 +77,11 @@ pub(crate) fn lower_main(
     fiber_return_sigs: &std::collections::HashMap<String, FunctionSig>,
 ) {
     let web = module.web;
-    let mut function = Function::new("main".to_string(), IrType::Void, PhpType::Void);
+    let mut function = Function::new(
+        crate::ir::MAIN_FUNCTION_NAME.to_string(),
+        IrType::Void,
+        PhpType::Void,
+    );
     function.flags.is_main = true;
     let all_global_var_names = collect_global_var_names(program);
     let mut function_global_names =
@@ -122,11 +128,13 @@ pub(crate) fn lower_main(
         &check_result.generic_call_sites,
         &check_result.loop_storage_types,
         &check_result.string_incdec_locals,
+        &check_result.typed_scalar_store_sites,
         &check_result.local_bind_kill_sites,
         &check_result.local_ref_detach_sites,
         &check_result.local_retype_sites,
         &check_result.mixed_storage_store_sites,
         &check_result.sparse_key_write_sites,
+        &check_result.array_layout_change_sites,
         &check_result.promotable_arrays,
         crate::types::TOP_LEVEL_SCOPE.to_string(),
         constants,
@@ -137,6 +145,7 @@ pub(crate) fn lower_main(
         None,
         true,
         all_global_var_names,
+        collect_global_write_names(program),
         Some(function_global_names),
         module.source_path.clone(),
         None,
@@ -185,6 +194,21 @@ fn collect_global_var_names(statements: &[Stmt]) -> std::collections::HashSet<St
     crate::global_decls::collect_global_var_names(statements)
 }
 
+/// Collects the literal `$GLOBALS['name']` write targets in one body.
+fn collect_global_write_names(statements: &[Stmt]) -> std::collections::HashSet<String> {
+    crate::global_decls::collect_global_write_names(statements)
+}
+
+/// Returns the program-wide global write set extended with one body's own writes.
+///
+/// Literal eval fragments are not part of the outer program AST, so their `$GLOBALS`
+/// assignments have to be merged into the shared set before the fragment is lowered.
+fn merged_global_write_names(module: &Module, body: &[Stmt]) -> std::collections::HashSet<String> {
+    let mut names = module.program_global_write_names.clone();
+    names.extend(collect_global_write_names(body));
+    names
+}
+
 /// Lowers one user-defined function declaration into an EIR function.
 pub(crate) fn lower_user_function(
     name: &str,
@@ -212,7 +236,14 @@ pub(crate) fn lower_user_function(
     // `Generator` object itself. The public signature stays `Generator` for
     // callers; only the EIR body return type becomes Mixed so `return $x`
     // lowers to a plain boxed Mixed return instead of a Generator coercion.
-    let body_return_type = generator_body_return_type(body, &eir_signature.return_type, signature.is_generator);
+    let body_return_type = if is_null_only_return_type(return_type) {
+        // A declared `null` return shares EIR's Void storage in the public signature, but its
+        // implicit end is PHP's runtime `TypeError`, not a plain void return. Lower the body as
+        // Mixed so `terminate_open_block` can emit that throw; callers still ignore the result.
+        PhpType::Mixed
+    } else {
+        generator_body_return_type(body, &eir_signature.return_type, signature.is_generator)
+    };
     let body_signature = logical_object_reference_body_signature(signature, &eir_signature);
     let mut function = Function::new(
         name.to_string(),
@@ -221,7 +252,9 @@ pub(crate) fn lower_user_function(
     );
     function.params = function_params(&eir_signature);
     function.flags.is_internal = is_internal;
+    function.flags.is_synthetic = is_internal && crate::ftp_prelude::is_private_function(name);
     function.flags.by_ref_return = signature.by_ref_return;
+    function.flags.is_null_return = is_null_only_return_type(return_type);
     // A typed promotable clone is the original function to PHP: backtraces and introspection
     // name the original, and `function_exists()` never lists the clone.
     function.source_name = crate::generics::promotable_clones::promotable_clone_source_name(name)
@@ -280,11 +313,13 @@ pub(crate) fn lower_user_function(
         &check_result.generic_call_sites,
         &check_result.loop_storage_types,
         &check_result.string_incdec_locals,
+        &check_result.typed_scalar_store_sites,
         &check_result.local_bind_kill_sites,
         &check_result.local_ref_detach_sites,
         &check_result.local_retype_sites,
         &check_result.mixed_storage_store_sites,
         &check_result.sparse_key_write_sites,
+        &check_result.array_layout_change_sites,
         &check_result.promotable_arrays,
         name.to_string(),
         constants,
@@ -294,7 +329,8 @@ pub(crate) fn lower_user_function(
         &eir_signature.params,
         None,
         false,
-        std::collections::HashSet::new(),
+        collect_global_var_names(body),
+        module.program_global_write_names.clone(),
         None,
         module.source_path.clone(),
         None,
@@ -328,17 +364,27 @@ pub(crate) fn lower_class_method(
     let name = format!("{}::{}", class_name, method_name);
     // Generator methods lower their body as a Mixed-returning coroutine; see
     // `generator_body_return_type`.
-    let method_body_return_type = generator_body_return_type(body, &signature.return_type, signature.is_generator);
+    let method_body_return_type = if is_null_only_return_type(return_type) {
+        PhpType::Mixed
+    } else {
+        generator_body_return_type(body, &signature.return_type, signature.is_generator)
+    };
     let mut function = Function::new(
         name.clone(),
         return_ir_type(&method_body_return_type),
         method_body_return_type.clone(),
     );
     function.lexical_class = Some(class_name.to_string());
+    let ftp_implementation = module.class_infos.get(class_name).is_some_and(|class| {
+        crate::ftp_prelude::is_session_class(class_name, class)
+            || crate::ftp_prelude::is_connection_factory(class_name, &crate::names::php_symbol_key(method_name), class)
+    });
     function.flags = FunctionFlags {
         is_method: true,
         is_static,
+        is_synthetic: ftp_implementation,
         by_ref_return: signature.by_ref_return,
+        is_null_return: is_null_only_return_type(return_type),
         ..FunctionFlags::default()
     };
     function.source_signature = Some(source_signature(&name, &signature));
@@ -414,11 +460,13 @@ pub(crate) fn lower_class_method(
         &check_result.generic_call_sites,
         &check_result.loop_storage_types,
         &check_result.string_incdec_locals,
+        &check_result.typed_scalar_store_sites,
         &check_result.local_bind_kill_sites,
         &check_result.local_ref_detach_sites,
         &check_result.local_retype_sites,
         &check_result.mixed_storage_store_sites,
         &check_result.sparse_key_write_sites,
+        &check_result.array_layout_change_sites,
         &check_result.promotable_arrays,
         name.clone(),
         constants,
@@ -428,7 +476,8 @@ pub(crate) fn lower_class_method(
         &body_params,
         None,
         false,
-        std::collections::HashSet::new(),
+        collect_global_var_names(body),
+        module.program_global_write_names.clone(),
         None,
         module.source_path.clone(),
         None,
@@ -508,8 +557,10 @@ pub(crate) fn lower_eval_aot_function(
         sparse_key_write_sites,
         boxed_reference_promotion_sites,
     ) = eval_aot_decision_maps();
+    let array_layout_change_sites = std::collections::HashMap::new();
     // An eval fragment was never checked, so no promotion decision exists for its locals.
     let promotable_arrays = crate::types::PromotableArrays::default();
+    let global_write_names = merged_global_write_names(module, body);
     let closures = lower_body_into_function(
         &mut function,
         None,
@@ -546,11 +597,13 @@ pub(crate) fn lower_eval_aot_function(
         &check_result.generic_call_sites,
         &check_result.loop_storage_types,
         &check_result.string_incdec_locals,
+        &check_result.typed_scalar_store_sites,
         &bind_kill_sites,
         &ref_detach_sites,
         &retype_sites,
         &mixed_storage_store_sites,
         &sparse_key_write_sites,
+        &array_layout_change_sites,
         &promotable_arrays,
         crate::types::TOP_LEVEL_SCOPE.to_string(),
         constants,
@@ -561,6 +614,7 @@ pub(crate) fn lower_eval_aot_function(
         None,
         false,
         collect_global_var_names(body),
+        global_write_names.clone(),
         None,
         module.source_path.clone(),
         None,
@@ -649,8 +703,10 @@ pub(crate) fn lower_eval_aot_scope_function(
         sparse_key_write_sites,
         boxed_reference_promotion_sites,
     ) = eval_aot_decision_maps();
+    let array_layout_change_sites = std::collections::HashMap::new();
     // An eval fragment was never checked, so no promotion decision exists for its locals.
     let promotable_arrays = crate::types::PromotableArrays::default();
+    let global_write_names = merged_global_write_names(module, body);
     let closures = lower_body_into_function(
         &mut function,
         None,
@@ -687,11 +743,13 @@ pub(crate) fn lower_eval_aot_scope_function(
         &check_result.generic_call_sites,
         &check_result.loop_storage_types,
         &check_result.string_incdec_locals,
+        &check_result.typed_scalar_store_sites,
         &bind_kill_sites,
         &ref_detach_sites,
         &retype_sites,
         &mixed_storage_store_sites,
         &sparse_key_write_sites,
+        &array_layout_change_sites,
         &promotable_arrays,
         crate::types::TOP_LEVEL_SCOPE.to_string(),
         constants,
@@ -702,6 +760,7 @@ pub(crate) fn lower_eval_aot_scope_function(
         None,
         false,
         collect_global_var_names(body),
+        global_write_names.clone(),
         None,
         module.source_path.clone(),
         eval_scope_reads,
@@ -815,11 +874,13 @@ pub(crate) fn lower_property_init_thunk(
         &check_result.generic_call_sites,
         &check_result.loop_storage_types,
         &check_result.string_incdec_locals,
+        &check_result.typed_scalar_store_sites,
         &check_result.local_bind_kill_sites,
         &check_result.local_ref_detach_sites,
         &check_result.local_retype_sites,
         &check_result.mixed_storage_store_sites,
         &check_result.sparse_key_write_sites,
+        &check_result.array_layout_change_sites,
         &check_result.promotable_arrays,
         function_name.clone(),
         constants,
@@ -829,6 +890,7 @@ pub(crate) fn lower_property_init_thunk(
         &params,
         None,
         false,
+        std::collections::HashSet::new(),
         std::collections::HashSet::new(),
         None,
         module.source_path.clone(),
@@ -1001,7 +1063,8 @@ pub(crate) fn lower_dynamic_constructor_thunk(
         }
     } else {
         // Only the padding case: an exact arity needs no thunk, and a site passing MORE arguments
-        // than a non-collecting constructor declares is not a candidate at all.
+        // than a non-collecting constructor declares calls it directly with the declared prefix
+        // (`ConstructorCallTarget::declared_args` in codegen) while the IR releases the surplus.
         if provided_args >= constructor.params.len() {
             return;
         }
@@ -1205,11 +1268,13 @@ pub(crate) fn lower_dynamic_constructor_thunk(
         &check_result.generic_call_sites,
         &check_result.loop_storage_types,
         &check_result.string_incdec_locals,
+        &check_result.typed_scalar_store_sites,
         &check_result.local_bind_kill_sites,
         &check_result.local_ref_detach_sites,
         &check_result.local_retype_sites,
         &check_result.mixed_storage_store_sites,
         &check_result.sparse_key_write_sites,
+        &check_result.array_layout_change_sites,
         &check_result.promotable_arrays,
         function_name.clone(),
         constants,
@@ -1219,6 +1284,7 @@ pub(crate) fn lower_dynamic_constructor_thunk(
         &params,
         None,
         false,
+        std::collections::HashSet::new(),
         std::collections::HashSet::new(),
         None,
         module.source_path.clone(),
@@ -1336,11 +1402,13 @@ pub(crate) fn lower_clone_override_function(
         &check_result.generic_call_sites,
         &check_result.loop_storage_types,
         &check_result.string_incdec_locals,
+        &check_result.typed_scalar_store_sites,
         &check_result.local_bind_kill_sites,
         &check_result.local_ref_detach_sites,
         &check_result.local_retype_sites,
         &check_result.mixed_storage_store_sites,
         &check_result.sparse_key_write_sites,
+        &check_result.array_layout_change_sites,
         &check_result.promotable_arrays,
         function_name.to_string(),
         constants,
@@ -1350,6 +1418,7 @@ pub(crate) fn lower_clone_override_function(
         params,
         None,
         false,
+        std::collections::HashSet::new(),
         std::collections::HashSet::new(),
         None,
         module.source_path.clone(),
@@ -1568,11 +1637,13 @@ pub(crate) fn lower_eval_native_default_helpers(
             &check_result.generic_call_sites,
             &check_result.loop_storage_types,
             &check_result.string_incdec_locals,
+            &check_result.typed_scalar_store_sites,
             &check_result.local_bind_kill_sites,
             &check_result.local_ref_detach_sites,
             &check_result.local_retype_sites,
             &check_result.mixed_storage_store_sites,
             &check_result.sparse_key_write_sites,
+            &check_result.array_layout_change_sites,
             &check_result.promotable_arrays,
             function_name.clone(),
             constants,
@@ -1582,6 +1653,7 @@ pub(crate) fn lower_eval_native_default_helpers(
             &[],
             None,
             false,
+            std::collections::HashSet::new(),
             std::collections::HashSet::new(),
             None,
             module.source_path.clone(),
@@ -1839,11 +1911,13 @@ fn lower_closure_function_with_signature(
         parent.generic_call_sites,
         parent.loop_storage_types,
         parent.string_incdec_locals,
+        parent.typed_scalar_store_sites,
         parent.bind_kill_sites,
         parent.ref_detach_sites,
         parent.retype_sites,
         parent.mixed_storage_store_sites,
         parent.sparse_key_write_sites,
+        parent.array_layout_change_sites,
         parent.promotable_arrays,
         loop_storage_scope,
         &parent.constants,
@@ -1854,6 +1928,7 @@ fn lower_closure_function_with_signature(
         recursive_binding,
         false,
         collect_global_var_names(body),
+        parent.global_write_names.clone(),
         None,
         parent.source_path().map(str::to_string),
         None,
@@ -1909,6 +1984,7 @@ fn lower_body_into_function(
     generic_call_sites: &std::collections::HashMap<(String, Span), String>,
     loop_storage_types: &crate::types::LoopStorageTypes,
     string_incdec_locals: &std::collections::HashSet<(String, String)>,
+    typed_scalar_store_sites: &std::collections::HashMap<(String, Span), PhpType>,
     bind_kill_sites: &std::collections::HashMap<Span, std::collections::HashSet<String>>,
     ref_detach_sites: &std::collections::HashMap<Span, std::collections::HashSet<String>>,
     retype_sites: &std::collections::HashMap<Span, std::collections::HashSet<String>>,
@@ -1917,6 +1993,7 @@ fn lower_body_into_function(
         std::collections::HashSet<String>,
     >,
     sparse_key_write_sites: &std::collections::HashMap<Span, std::collections::HashSet<String>>,
+    array_layout_change_sites: &std::collections::HashMap<Span, std::collections::HashSet<String>>,
     promotable_arrays: &crate::types::PromotableArrays,
     loop_storage_scope: String,
     constants: &std::collections::HashMap<String, (ExprKind, PhpType)>,
@@ -1927,6 +2004,7 @@ fn lower_body_into_function(
     recursive_closure_binding: Option<RecursiveClosureBinding>,
     in_main: bool,
     all_global_var_names: std::collections::HashSet<String>,
+    global_write_names: std::collections::HashSet<String>,
     function_global_names: Option<
         std::collections::HashMap<String, Option<std::collections::HashSet<String>>>,
     >,
@@ -1968,11 +2046,13 @@ fn lower_body_into_function(
             array_push_property_plans, member_receiver_types, array_append_element_types, element_value_views,
             local_value_read_types,
             boxed_reference_promotion_sites, first_class_builtin_call_types, generic_call_sites,
-            loop_storage_types, string_incdec_locals, bind_kill_sites, ref_detach_sites,
-            retype_sites, mixed_storage_store_sites, sparse_key_write_sites, promotable_arrays,
+            loop_storage_types, string_incdec_locals, typed_scalar_store_sites, bind_kill_sites,
+            ref_detach_sites,
+            retype_sites, mixed_storage_store_sites, sparse_key_write_sites, array_layout_change_sites,
+            promotable_arrays,
             loop_storage_scope.clone(), constants,
             current_class.clone(), PhpType::Void, false, params, None, false,
-            all_global_var_names.clone(), None, source_path.clone(), None, web,
+            all_global_var_names.clone(), global_write_names.clone(), None, source_path.clone(), None, web,
         ));
         eager_validators.push(validator);
     }
@@ -2085,11 +2165,13 @@ fn lower_body_into_function(
         generic_call_sites,
         loop_storage_types,
         string_incdec_locals,
+        typed_scalar_store_sites,
         bind_kill_sites,
         ref_detach_sites,
         retype_sites,
         mixed_storage_store_sites,
         sparse_key_write_sites,
+        array_layout_change_sites,
         promotable_arrays,
         loop_storage_scope,
         constants,
@@ -2099,6 +2181,7 @@ fn lower_body_into_function(
         return_php_type,
         in_main,
         all_global_var_names,
+        global_write_names,
         source_path,
         web,
     );
@@ -2274,6 +2357,11 @@ fn mark_generator_if_needed(
     function.flags.is_generator = true;
 }
 
+/// Returns whether the source hint is PHP's standalone `null` return type.
+fn is_null_only_return_type(return_type: Option<&TypeExpr>) -> bool {
+    matches!(return_type, Some(TypeExpr::Named(name)) if name.as_str().eq_ignore_ascii_case("null"))
+}
+
 /// Returns the EIR return type to lower a function body with.
 ///
 /// For a generator the compiled body is a coroutine whose `return` produces the value later
@@ -2302,9 +2390,38 @@ fn terminate_open_block(ctx: &mut LoweringContext<'_, '_>) {
         return;
     }
     if matches!(ctx.return_php_type, PhpType::Never) {
-        let message = ctx
-            .intern_string("Fatal error: A never-returning function must not implicitly return\n");
-        ctx.builder.terminate(Terminator::Fatal { message });
+        let message = format!(
+            "{}(): never-returning function must not implicitly return",
+            crate::ir_lower::object_boundaries::callable_label(ctx),
+        );
+        crate::ir_lower::stmt::lower_throw_access_exception(
+            ctx,
+            "TypeError",
+            &message,
+            crate::span::Span::dummy(),
+        );
+        return;
+    }
+    if ctx.return_type_is_declared
+        && !matches!(ctx.return_php_type, PhpType::Void)
+        && !ctx.builder.function().flags.is_generator
+    {
+        let type_name = if ctx.builder.function().flags.is_null_return {
+            "null".to_string()
+        } else {
+            crate::types::diagnostic_names::php_type_name(&ctx.return_php_type)
+        };
+        let message = format!(
+            "{}(): Return value must be of type {}, none returned",
+            crate::ir_lower::object_boundaries::callable_label(ctx),
+            type_name,
+        );
+        crate::ir_lower::stmt::lower_throw_access_exception(
+            ctx,
+            "TypeError",
+            &message,
+            crate::span::Span::dummy(),
+        );
         return;
     }
     if ctx.return_type == IrType::Void {

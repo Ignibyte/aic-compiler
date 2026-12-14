@@ -141,7 +141,7 @@ echo (new MethodConsumer())->value(7), MethodConsumer::staticValue(value: 8);
         crate::parser::ast::ExprKind::ScopedConstantAccess {
             receiver: crate::parser::ast::StaticReceiver::Self_, ..
         }), "{target_name}: preserve source-visible constant receiver");
-    let main = module.functions.iter().find(|function| function.name == "main").unwrap();
+    let main = module.functions.iter().find(|function| function.flags.is_main).unwrap();
     assert!(main.blocks.iter().any(|block| {
         matches!(block.terminator, Some(crate::ir::Terminator::Throw { .. }))
     }), "{target_name}: lazy lexical defaults lower through ordinary EIR exception control flow");
@@ -295,7 +295,7 @@ class Consumer { use Values; public function __construct(string $value) {} }
 function argument(): string { echo 'argument'; return 'value'; }
 try { new Consumer(argument()); } catch (Error $e) { echo 'caught'; }
 "#);
-    let main = module.functions.iter().find(|function| function.name == "main").unwrap();
+    let main = module.functions.iter().find(|function| function.flags.is_main).unwrap();
     assert!(main.instructions.iter().any(|inst| inst.op == crate::ir::Op::TryPushHandler));
     assert!(main.instructions.iter().any(|inst| inst.op == crate::ir::Op::ThrowException));
 }
@@ -319,7 +319,9 @@ try { Consumer::$valid = 'value'; } catch (Error $e) { echo 'write'; }
         &parsed, &check.functions, &check.classes, &check.interfaces,
         &check.scalar_guard_arg_sites,
     );
-    let optimized = optimizer.eliminate_dead_code(parsed, check.local_binding_decision_spans());
+    let optimized = optimizer.eliminate_dead_code(
+        parsed, check.local_binding_decision_spans(), check.branch_boxed_store_sites.clone(),
+    );
     assert_eq!(optimized.iter().filter(|statement| {
         matches!(&statement.kind, crate::parser::ast::StmtKind::Try { catches, .. } if !catches.is_empty())
     }).count(), 2);
@@ -339,7 +341,7 @@ try { (new Consumer())->value(9); } catch (Error $error) { echo 'bad'; }
 try { Consumer::staticValue(value: 9); } catch (Error $error) { echo 'bad'; }
 "#;
     let parsed = crate::parser::parse(&crate::lexer::tokenize(source).unwrap()).unwrap();
-    let compatibility = crate::optimize::eliminate_dead_code(parsed.clone(), Default::default());
+    let compatibility = crate::optimize::eliminate_dead_code(parsed.clone(), Default::default(), Default::default());
     assert_eq!(compatibility.iter().filter(|statement| {
         matches!(&statement.kind, crate::parser::ast::StmtKind::Try { catches, .. } if !catches.is_empty())
     }).count(), 4, "AST-only defaults must remain conservative without checker metadata");
@@ -348,7 +350,9 @@ try { Consumer::staticValue(value: 9); } catch (Error $error) { echo 'bad'; }
         &parsed, &check.functions, &check.classes, &check.interfaces,
         &check.scalar_guard_arg_sites,
     );
-    let optimized = optimizer.eliminate_dead_code(parsed, check.local_binding_decision_spans());
+    let optimized = optimizer.eliminate_dead_code(
+        parsed, check.local_binding_decision_spans(), check.branch_boxed_store_sites.clone(),
+    );
     assert_eq!(optimized.iter().filter(|statement| {
         matches!(&statement.kind, crate::parser::ast::StmtKind::Try { catches, .. } if !catches.is_empty())
     }).count(), 2);
@@ -372,7 +376,9 @@ catch (Error $error) {{ echo 'default'; }}
             &parsed, &check.functions, &check.classes, &check.interfaces,
         &check.scalar_guard_arg_sites,
         );
-        let optimized = optimizer.eliminate_dead_code(parsed, check.local_binding_decision_spans());
+        let optimized = optimizer.eliminate_dead_code(
+        parsed, check.local_binding_decision_spans(), check.branch_boxed_store_sites.clone(),
+    );
         assert!(optimized.iter().any(|statement| matches!(&statement.kind,
             crate::parser::ast::StmtKind::Try { catches, .. } if catches.iter().any(|catch|
                 catch.exception_types.iter().any(|name| name == "RuntimeException")))),

@@ -19,6 +19,7 @@ use super::*;
 pub(crate) const PROBED_FUNCTIONS: &[&str] = &[
     "ini_get",
     "ini_set",
+    "ini_alter",
     "ini_get_all",
     GET_CONFIGURATION_FN,
     RESET_FN,
@@ -107,6 +108,62 @@ pub fn inject_if_used(
     })
 }
 
+/// Injects ONLY the CLI ini surface (`ini_get`/`ini_set`/`ini_get_all` plus the shared
+/// helpers and the `ELEPHC_INI_*` block) for a program that references them.
+///
+/// Used by the in-process codegen harness, whose injection chain mirrors the production
+/// pipeline stage by stage and must offer the same names for tests that compile curl+ini
+/// programs in-process — the curl prelude's open_basedir guard reads `ini_get` now, so a
+/// curl test harness compile without this surface says `Undefined function: ini_get`.
+/// The `--web` variants are excluded: the harness does not build web binaries, and the
+/// production pipeline's ini block skips them for exactly the redeclaration reason the
+/// block above documents.
+///
+/// Runs under `crate::compiler_stack::with_compiler_stack` like every prelude injection
+/// whose usage scan walks the whole program.
+#[allow(dead_code)] // public test/support API; the compiler pipeline inlines the same block in `inject_if_used`.
+pub fn inject_ini_wrappers(
+    program: Program,
+    php_version: PhpVersion,
+    overrides: &[(String, String)],
+    inventory: &mut crate::optimize::reachability::PreludeInventory,
+) -> Program {
+    let ini_get_used = detect::program_references(&program, "ini_get")
+        && !detect::program_declares(&program, "ini_get");
+    let ini_alter_used = detect::program_references(&program, "ini_alter")
+        && !detect::program_declares(&program, "ini_alter");
+    let ini_set_used = (detect::program_references(&program, "ini_set") || ini_alter_used)
+        && !detect::program_declares(&program, "ini_set");
+    let ini_get_all_used = detect::program_references(&program, "ini_get_all")
+        && !detect::program_declares(&program, "ini_get_all");
+    if !(ini_get_used || ini_set_used || ini_get_all_used || ini_alter_used) {
+        return program;
+    }
+    let mut combined = crate::synthetic_class::internal_declarations(|| {
+        let mut declarations = ini_helper_declarations(php_version, overrides);
+        if ini_get_used {
+            declarations.push(build::cli_ini_get_decl());
+        }
+        if ini_set_used {
+            declarations.push(build::cli_ini_set_decl());
+        }
+        if ini_alter_used {
+            declarations.push(crate::shared_ini_prelude::alter_declaration());
+        }
+        if ini_get_all_used {
+            declarations.push(ini_module_known_declaration(false));
+            declarations.push(build::cli_ini_get_all_decl());
+        }
+        // The runtime `ELEPHC_INI_*` helper block ships with the ini surface on the CLI
+        // path, exactly as the full pipeline's ini block does.
+        declarations.extend(env_override_declarations());
+        declarations
+    });
+    inventory.record_program("opcache-ini", &combined);
+    combined.extend(program);
+    combined
+}
+
 /// Whether a binary's OPcache configuration is the CLI default: no `--web`, and no `--ini` for an
 /// `opcache.*` directive.
 ///
@@ -173,8 +230,11 @@ fn inject_if_used_on_compiler_stack(
         // UNCONDITIONALLY (pay-for-use there comes from
         // `prune_unreachable_prelude_functions`, not from a reference check), and its body
         // runs the same opcache arms — so the flag is simply true.
+        // `ini_alter()` is php-src's alias of `ini_set()`: its injected wrapper calls the
+        // `ini_set()` one, so a reference to either needs it.
+        let ini_alter_used = references("ini_alter") && !declares("ini_alter");
         let ini_set_injected = web
-            || (references("ini_set")
+            || ((references("ini_set") || ini_alter_used)
                 && !declares("ini_set"));
 
         // Interpreter-backed eval can select an OPcache callable at runtime, including
@@ -322,6 +382,12 @@ fn inject_if_used_on_compiler_stack(
                     declarations.push(build::cli_ini_get_all_decl());
                 }
             }
+        }
+
+        // The alias rides on whichever `ini_set()` this binary has, the CLI wrapper above or
+        // the `--web` one, which the web prelude always declares.
+        if ini_alter_used {
+            declarations.push(crate::shared_ini_prelude::alter_declaration());
         }
 
         // The runtime `ELEPHC_INI_*` helper block, emitted ONCE and only on the CLI path (under

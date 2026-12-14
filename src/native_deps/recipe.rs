@@ -15,8 +15,8 @@ use crate::codegen_support::platform::Target;
 use super::catalog::PackageVersion;
 use super::error::{NativeError, NativeErrorKind};
 use super::recipes::{
-    bzip2, curl, gmp, libmagic, libssh2, libtidy, libxml2, libzip, nghttp2, oniguruma, openssl,
-    openssl_crypto, pcre2, xz, zlib,
+    bzip2, curl, gmp, icu, libmagic, libpq, libssh2, libtidy, libxml2, libzip, nghttp2,
+    oniguruma, openssl, openssl_crypto, pcre2, sodium, xz, zlib,
 };
 use super::toolchain::NativeToolchain;
 
@@ -55,31 +55,37 @@ enum BuiltInRecipe {
     Curl,
     Libxml2,
     Gmp,
+    Sodium,
     Libmagic,
     Libtidy,
     Bzip2,
     Xz,
     Libzip,
+    Icu,
+    Libpq,
 }
 
 /// Resolves a package and immutable recipe revision to its built-in executor.
 fn built_in_recipe(package: &str, revision: u32) -> Option<BuiltInRecipe> {
     match (package, revision) {
         ("oniguruma", 3) => Some(BuiltInRecipe::Oniguruma),
-        ("pcre2", 10) => Some(BuiltInRecipe::Pcre2),
+        ("pcre2", 12) => Some(BuiltInRecipe::Pcre2),
         ("zlib", 1) => Some(BuiltInRecipe::Zlib),
         ("openssl", 2) => Some(BuiltInRecipe::Openssl),
         ("openssl-crypto", 2) => Some(BuiltInRecipe::OpensslCrypto),
         ("nghttp2", 2) => Some(BuiltInRecipe::Nghttp2),
         ("libssh2", 2) => Some(BuiltInRecipe::Libssh2),
         ("curl", 4) => Some(BuiltInRecipe::Curl),
-        ("libmagic", 1) => Some(BuiltInRecipe::Libmagic),
+        ("libmagic", 13) => Some(BuiltInRecipe::Libmagic),
         ("libxml2", 11) => Some(BuiltInRecipe::Libxml2),
         ("gmp", 2) => Some(BuiltInRecipe::Gmp),
+        ("libsodium", 1) => Some(BuiltInRecipe::Sodium),
         ("libtidy", 1) => Some(BuiltInRecipe::Libtidy),
         ("bzip2", 1) => Some(BuiltInRecipe::Bzip2),
         ("xz", 1) => Some(BuiltInRecipe::Xz),
+        ("libpq", 2) => Some(BuiltInRecipe::Libpq),
         ("libzip", 1) => Some(BuiltInRecipe::Libzip),
+        ("icu", 49) => Some(BuiltInRecipe::Icu),
         _ => None,
     }
 }
@@ -99,10 +105,13 @@ impl RecipeRunner for CuratedRecipes {
             Some(BuiltInRecipe::Libmagic) => libmagic::build(request),
             Some(BuiltInRecipe::Libxml2) => libxml2::build(request),
             Some(BuiltInRecipe::Gmp) => gmp::build(request),
+            Some(BuiltInRecipe::Sodium) => sodium::build(request),
             Some(BuiltInRecipe::Libtidy) => libtidy::build(request),
             Some(BuiltInRecipe::Bzip2) => bzip2::build(request),
             Some(BuiltInRecipe::Xz) => xz::build(request),
+            Some(BuiltInRecipe::Libpq) => libpq::build(request),
             Some(BuiltInRecipe::Libzip) => libzip::build(request),
+            Some(BuiltInRecipe::Icu) => icu::build(request),
             None => Err(NativeError::new(
                 NativeErrorKind::Build,
                 format!(
@@ -145,7 +154,9 @@ mod tests {
         assert!(built_in_recipe("pcre2", 7).is_none());
         assert!(built_in_recipe("pcre2", 8).is_none());
         assert!(built_in_recipe("pcre2", 9).is_none());
-        assert!(matches!(built_in_recipe("pcre2", 10), Some(BuiltInRecipe::Pcre2)));
+        assert!(built_in_recipe("pcre2", 10).is_none());
+        assert!(built_in_recipe("pcre2", 11).is_none());
+        assert!(matches!(built_in_recipe("pcre2", 12), Some(BuiltInRecipe::Pcre2)));
     }
 
     /// Verifies the dispatcher recognizes curl and every library it links by exact catalog

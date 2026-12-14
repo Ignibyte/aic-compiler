@@ -149,6 +149,7 @@ pub fn lower_core_builtin(
         CoreBuiltinOp::SetErrorHandler => lower_handler_operands(ctx, call, true)?,
         CoreBuiltinOp::SetExceptionHandler => lower_handler_operands(ctx, call, false)?,
         CoreBuiltinOp::TriggerError => lower_trigger_operands(ctx, call, 1_024)?,
+        CoreBuiltinOp::BuiltinNotice => lower_trigger_operands(ctx, call, 8)?,
         CoreBuiltinOp::BuiltinWarning => lower_trigger_operands(ctx, call, 2)?,
         CoreBuiltinOp::BuiltinWarningAt => lower_trigger_operands_at_line(ctx, call, 2)?,
         CoreBuiltinOp::BuiltinDeprecatedAt => lower_trigger_operands_at_line(ctx, call, 8_192)?,
@@ -166,6 +167,14 @@ pub fn lower_core_builtin(
             ));
         }
         CoreBuiltinOp::GetIncludedFiles => Vec::new(),
+        // Direct calls are intercepted before builtin lowering (`ir_lower::expr::
+        // shutdown_functions`), which builds the argument container like `call_user_func()`.
+        // Only a callback taken from a spread reaches this point.
+        CoreBuiltinOp::RegisterShutdownFunction => {
+            return Err(BuiltinLoweringError::new(
+                "register_shutdown_function() needs its callback as a positional or named argument, not from an unpacked array",
+            ));
+        }
         _ => call.operands.to_vec(),
     };
     let handler_temporaries = if matches!(

@@ -9,6 +9,8 @@
 
 use crate::support::*;
 
+#[path = "preg_capture_types.rs"]
+mod preg_capture_types;
 #[path = "preg_match_all_review.rs"]
 mod preg_match_all_review;
 
@@ -2880,6 +2882,26 @@ echo count($parts) . "|" . $parts[0] . "|" . $parts[1];
     assert_eq!(out, "2|hello|world");
 }
 
+/// A boxed `mixed` subject keeps the pattern intact for `preg_split()` and
+/// `preg_replace_callback()`: scalar coercion must not clobber the ABI registers.
+#[test]
+fn test_preg_split_and_callback_keep_pattern_with_mixed_subject() {
+    let out = compile_and_run(
+        r#"<?php
+function box(mixed $v): mixed { return $v; }
+var_dump(preg_split("/1/", box(123)));
+var_dump(preg_replace_callback("/1/", fn($m) => "Y", box(123)));
+var_dump(preg_replace("/1/", "X", box(123)));
+var_dump(preg_match("/1/", box(123)));
+"#,
+    );
+    assert_eq!(
+        out,
+        "array(2) {\n  [0]=>\n  string(0) \"\"\n  [1]=>\n  string(2) \"23\"\n}\n\
+         string(3) \"Y23\"\nstring(3) \"X23\"\nint(1)\n"
+    );
+}
+
 /// Verifies `preg_split` applies limit, delimiter capture, and offset capture flags.
 #[test]
 fn test_preg_split_limit_delimiter_and_offset_capture() {
@@ -3205,6 +3227,62 @@ fn test_is_callable_object_method_array_missing_method_returns_false() {
             $obj = new Greeter();
             $cb = [$obj, "missing"];
             echo is_callable($cb) ? "y" : "n";
+        "#,
+    );
+    assert_eq!(out, "n");
+}
+
+/// Verifies a callable array naming a method the class does not declare is callable when the
+/// class implements `__call`, matching PHP's magic-method dispatch.
+#[test]
+fn test_is_callable_object_method_array_missing_method_with_call_returns_true() {
+    let out = compile_and_run(
+        r#"<?php
+            class Greeter {
+                public function __call(string $name, array $args) {
+                    return "hi";
+                }
+            }
+            $obj = new Greeter();
+            echo is_callable([$obj, "missing"]) ? "y" : "n";
+        "#,
+    );
+    assert_eq!(out, "y");
+}
+
+/// Verifies a declared public method remains callable on a class that also implements `__call`.
+#[test]
+fn test_is_callable_object_method_array_declared_method_with_call_returns_true() {
+    let out = compile_and_run(
+        r#"<?php
+            class Greeter {
+                public function __call(string $name, array $args) {
+                    return "magic";
+                }
+                public function hello() {
+                    return "hi";
+                }
+            }
+            $obj = new Greeter();
+            echo is_callable([$obj, "hello"]) ? "y" : "n";
+        "#,
+    );
+    assert_eq!(out, "y");
+}
+
+/// Verifies `__call` alone does NOT make the OBJECT callable: only `__invoke` does. Without
+/// this guard the array probe's `__call` fallback would leak into `is_callable($obj)`.
+#[test]
+fn test_is_callable_object_with_only_call_returns_false() {
+    let out = compile_and_run(
+        r#"<?php
+            class Greeter {
+                public function __call(string $name, array $args) {
+                    return "hi";
+                }
+            }
+            $obj = new Greeter();
+            echo is_callable($obj) ? "y" : "n";
         "#,
     );
     assert_eq!(out, "n");
@@ -3647,6 +3725,48 @@ echo "|", ((gettimeofday(true) > 1700000000.0) ? "float_ok" : "float_bad");
     assert_eq!(out, "array_ok|float_ok");
 }
 
+/// Verifies `uniqid()` composes `gettimeofday()` and `sprintf` into PHP's 13-hex-digit body,
+/// keeps the prefix, and appends php-src's `%.8F` entropy suffix (one digit, a dot, eight
+/// decimals: 23 characters without a prefix) under `$more_entropy`. Injected by the
+/// version prelude as a pure-PHP declaration (like `zend_version`), so no fixture asserts the
+/// clock-dependent value itself.
+#[test]
+fn test_uniqid_shape_prefix_and_entropy() {
+    let out = compile_and_run(
+        r#"<?php
+$u = uniqid();
+echo strlen($u) === 13 ? "len" : "badlen";
+echo "|", str_starts_with(uniqid("pre_"), "pre_") ? "prefix" : "badprefix";
+$e = uniqid("", true);
+$shaped = strlen($e) === 23 && ctype_xdigit(substr($e, 0, 13)) && ctype_digit($e[13])
+    && $e[14] === "." && ctype_digit(substr($e, 15));
+echo "|", $shaped ? "entropy" : "noentropy:" . $e;
+echo "|", strlen(uniqid("p_", true));
+"#,
+    );
+    assert_eq!(out, "len|prefix|entropy|25");
+}
+
+/// Verifies `random_bytes()` composes `random_int()`/`chr()` into a `$length`-byte string,
+/// rejects a non-positive length with PHP's `ValueError`, and is injected pay-for-use like
+/// `uniqid()`.
+#[test]
+fn test_random_bytes_length_and_value_error() {
+    let out = compile_and_run(
+        r#"<?php
+echo strlen(random_bytes(8)), ":";
+echo strlen(random_bytes(64)), ":";
+echo random_bytes(16) !== random_bytes(16) ? "diff" : "same", ":";
+try {
+    random_bytes(0);
+} catch (\ValueError $e) {
+    echo "value-error";
+}
+"#,
+    );
+    assert_eq!(out, "8:64:diff:value-error");
+}
+
 /// Verifies strftime()/gmstrftime() translate `%`-specifiers to formatted output: 1:1 mappings,
 /// composites (`%T`), the computed day-of-year (`%j`) and century (`%C`), surrounding literal text
 /// (letters are escaped so `date()` keeps them literal), and `%%`. 2024-06-15 12:00:00 UTC is a
@@ -3954,4 +4074,89 @@ echo ym('on 2026-11 ok'), "\n", (new Mail())->host('mail ada@example.org'), "\n"
         "2026/11|5|0,year,1,mon,2\n1 example.org ada\n0,miss,1,hit,2\n0 0\na:b-\nt3\n"
     );
     assert!(output.stderr.contains("HEAP DEBUG: leak summary: clean"), "{}", output.stderr);
+/// `phpinfo()` renders the compile-time version, loaded modules, directives and environment.
+#[test]
+fn test_phpinfo_reports_full_compile_time_table() {
+    let out = compile_and_run(
+        r#"<?php
+ob_start(); phpinfo(); $o = ob_get_clean();
+foreach ([
+    "PHP Version => 8.5.0",
+    "Loaded Modules",
+    "Core",
+    "fileinfo support => enabled",
+    "pcre.backtrack_limit => 1000000",
+    "ELEPHC_TARGET => ",
+    "ELEPHC_SAPI => cli",
+] as $needle) {
+    echo str_contains($o, $needle) ? "1" : "0";
+}
+"#,
+    );
+    assert_eq!(out, "1111111");
+}
+
+/// `phpinfo(0)` prints only the page header, as php-src's zero flag selects no section.
+#[test]
+fn test_phpinfo_zero_flags_prints_only_the_header() {
+    let out = compile_and_run(
+        r#"<?php
+ob_start(); phpinfo(0); $o = ob_get_clean();
+echo strlen($o), "|", trim($o), "\n";
+"#,
+    );
+    assert_eq!(out, "10|phpinfo()\n");
+}
+
+/// The rendered version follows the selected `--php-version` profile.
+#[test]
+fn test_phpinfo_reports_selected_php_profile() {
+    let out = compile_and_run_with_php_version(
+        r#"<?php
+ob_start(); phpinfo(); $o = ob_get_clean();
+echo str_contains($o, "PHP Version => 8.4.0") ? "8.4" : "bad";
+"#,
+        elephc::php_version::PhpVersion::Php84,
+    );
+    assert_eq!(out, "8.4");
+}
+
+/// Compile-time `--ini` overrides replace the rendered directive defaults.
+#[test]
+fn test_phpinfo_reports_ini_overrides() {
+    struct IniRestore;
+    impl Drop for IniRestore {
+        /// Clears the per-thread overrides even when the assertion fails.
+        fn drop(&mut self) {
+            elephc::codegen::set_ini_overrides(Vec::new());
+        }
+    }
+    elephc::codegen::set_ini_overrides(vec![
+        ("display_errors".to_string(), "0".to_string()),
+        ("html_errors".to_string(), "1".to_string()),
+        ("date.timezone".to_string(), "Europe/Paris".to_string()),
+    ]);
+    let _restore = IniRestore;
+    let out = compile_and_run(
+        r#"<?php
+ob_start(); phpinfo(); $o = ob_get_clean();
+echo str_contains($o, "display_errors => Off") ? "1" : "0";
+echo str_contains($o, "html_errors => On") ? "1" : "0";
+echo str_contains($o, "date.timezone => Europe/Paris") ? "1" : "0";
+"#,
+    );
+    assert_eq!(out, "111");
+}
+
+/// `phpinfo(INFO_MODULES)` reports fileinfo from the compiler-shipped AOT surface, matching
+/// `extension_loaded('fileinfo')`; the eval interpreter keeps its own list without it.
+#[test]
+fn test_phpinfo_reports_fileinfo_support() {
+    let out = compile_and_run(
+        r#"<?php
+ob_start(); phpinfo(8); $output = ob_get_clean();
+echo str_contains($output, "fileinfo support => enabled") ? "yes" : "no";
+"#,
+    );
+    assert_eq!(out, "yes");
 }

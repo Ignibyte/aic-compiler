@@ -73,6 +73,37 @@ echo str($one), " ", num($one), " ", real($one), " ", flag($one), "\n";
     assert_eq!(out, "str(): Argument #1 ($s) must be of type string, null given, called in F on line 11\nnum(): Argument #1 ($i) must be of type int, null given, called in F on line 12\nreal(): Argument #1 ($f) must be of type float, null given, called in F on line 13\nflag(): Argument #1 ($b) must be of type bool, null given, called in F on line 14\nstr(): Argument #1 ($s) must be of type string, array given, called in F on line 15\nnum(): Argument #1 ($i) must be of type int, Plain given, called in F on line 16\ns:name\nnum(): Argument #1 ($i) must be of type int, Name given, called in F on line 18\ns:1 i:1 f:1 b:T\n");
 }
 
+/// Coercive mode still rejects a container or a disallowed `null` at a scalar-union boundary;
+/// scalars keep passing without the union's preferred conversion (documented divergence).
+#[test]
+fn test_weak_mixed_container_to_scalar_union_raises_type_error() {
+    let out = compile_and_run(
+        r#"<?php
+class Plain {}
+function box(mixed $v): mixed { return $v; }
+function g(int|string $v): string { return gettype($v); }
+function h(?string $v): string { return gettype($v); }
+foreach ([["array", []], ["null", null], ["object", new Plain()]] as [$name, $value]) {
+    try { $r = g(box($value)); echo "g($name):$r\n"; }
+    catch (TypeError $e) { echo "g($name):", str_replace(__FILE__, "F", $e->getMessage()), "\n"; }
+    try { $r = h(box($value)); echo "h($name):$r\n"; }
+    catch (TypeError $e) { echo "h($name):", str_replace(__FILE__, "F", $e->getMessage()), "\n"; }
+}
+echo "h(null):", h(box(null)), "\n";
+"#,
+    );
+    assert_eq!(
+        out,
+        "g(array):g(): Argument #1 ($v) must be of type string|int, array given, called in F on line 7\n\
+         h(array):h(): Argument #1 ($v) must be of type ?string, array given, called in F on line 9\n\
+         g(null):g(): Argument #1 ($v) must be of type string|int, null given, called in F on line 7\n\
+         h(null):NULL\n\
+         g(object):g(): Argument #1 ($v) must be of type string|int, Plain given, called in F on line 7\n\
+         h(object):h(): Argument #1 ($v) must be of type ?string, Plain given, called in F on line 9\n\
+         h(null):NULL\n"
+    );
+}
+
 /// `?string`, `mixed`, `string|null` and an implicitly nullable `string $s = null` keep
 /// accepting null, and builtins keep their own null handling (no TypeError).
 #[test]
@@ -1763,6 +1794,53 @@ echo "done\n";
     assert!(output.stderr.contains("leak summary: clean"), "{}", output.stderr);
 }
 
+/// A call PHP binds without virtual dispatch (`parent::m()`, `self::m()`, `C::m()`) is
+/// checked against the method it names even when a subclass overrides it with a wider
+/// parameter: the override cannot be selected. `static::m()` and `$o->m()` stay with the
+/// override the receiver selects.
+#[test]
+fn test_scalar_checks_cover_statically_bound_calls_to_overridden_methods() {
+    let out = compile_and_run(
+        r#"<?php
+function box(mixed $v): mixed { return $v; }
+function show(TypeError $e): void { echo explode(', called', $e->getMessage())[0], "\n"; }
+class A {
+    public function f(int $n): void { echo "A::f ", $n, "\n"; }
+    public static function g(int $n): void { echo "A::g ", $n, "\n"; }
+}
+class B extends A {
+    public function f(mixed $n): void { echo "B::f ", gettype($n), "\n"; }
+    public static function g(mixed $n): void { echo "B::g ", gettype($n), "\n"; }
+    public static function late(mixed $v): void { static::g($v); }
+}
+class C extends A {
+    public function f(mixed $n): void { parent::f($n); }
+    public static function g(mixed $n): void { parent::g($n); }
+    public function own(mixed $n): void { self::f($n); }
+}
+try { (new C)->f("x"); } catch (TypeError $e) { show($e); }
+(new C)->f("7");
+try { (new C)->own([1]); } catch (TypeError $e) { show($e); }
+try { C::g(box("x")); } catch (TypeError $e) { show($e); }
+try { A::g(box("x")); } catch (TypeError $e) { show($e); }
+A::g(box("3"));
+B::g(box("x"));
+B::late("x");
+(new B)->f(box("x"));
+"#,
+    );
+    assert_eq!(out, r#"A::f(): Argument #1 ($n) must be of type int, string given
+A::f 7
+A::f(): Argument #1 ($n) must be of type int, array given
+A::g(): Argument #1 ($n) must be of type int, string given
+A::g(): Argument #1 ($n) must be of type int, string given
+A::g 3
+B::g string
+B::g string
+B::f string
+"#);
+}
+
 /// Under `strict_types=1` a bound method callable refuses an `int` for a `string` parameter in
 /// every form, including `call_user_func_array($o->m(...), [...])`, which the compiler lowers
 /// to a direct call.
@@ -1977,5 +2055,63 @@ echo "next\n";
     );
     assert!(output.success, "{}", output.stderr);
     assert_eq!(output.stdout, "dz\ng 2 20\ndz\ng 2 20\ndz\ng 2 20\nnext\n");
+    assert!(output.stderr.contains("leak summary: clean"), "{}", output.stderr);
+}
+
+/// Strict scalar unions guard a boxed `mixed` argument from its runtime tag and keep the
+/// caller's `catch` reachable; the message uses the value's runtime type, not a static member.
+#[test]
+fn test_mixed_argument_to_scalar_union_uses_the_runtime_type() {
+    let out = compile_and_run(
+        r#"<?php
+declare(strict_types=1);
+function want(int|string $v): string { return gettype($v); }
+function box(mixed $v): mixed { return $v; }
+foreach ([true, 1.5, "ok", 3] as $v) {
+    try { echo want(box($v)), "|"; } catch (TypeError $e) { echo str_replace(__FILE__, "F", $e->getMessage()), "|"; }
+}
+"#,
+    );
+    assert_eq!(
+        out,
+        "want(): Argument #1 ($v) must be of type string|int, true given, called in F on line 6|\
+         want(): Argument #1 ($v) must be of type string|int, float given, called in F on line 6|\
+         string|integer|"
+    );
+}
+
+/// An array a skipped branch leaves in a local is refused by a scalar parameter. The checker
+/// sees `mixed` after the join, lowering sees the array on the path that stored nothing, and a
+/// statically typed argument got no check: functions, methods, constructors, named and spread
+/// arguments all received the array pointer as the scalar.
+#[test]
+fn test_array_left_by_an_untaken_branch_is_refused_by_scalar_parameters() {
+    let output = compile_and_run_with_heap_debug(
+        r#"<?php
+function need_str(string $s): int { return strlen($s); }
+function need_int(int $n, string $s = "d"): int { return $n; }
+class K { function __construct(public string $s = "") {} function m(string $s): int { return strlen($s); } static function sm(float $f): float { return $f; } }
+function f(bool $c, mixed $v, int $how): mixed {
+    $m = [["a"]];
+    if ($c) { $m = $v; }
+    switch ($how) {
+        case 0: return need_str($m);
+        case 1: return need_int($m);
+        case 2: return (new K())->m($m);
+        case 3: return K::sm($m);
+        case 4: return strlen((new K($m))->s);
+        case 5: return need_str(s: $m);
+        case 6: return need_int(s: "q", n: $m);
+        default: return need_str(...[$m]);
+    }
+}
+for ($how = 0; $how < 8; $how++) {
+    try { echo $how, "=", f(false, "x", $how), "\n"; } catch (TypeError $e) { echo $how, ": ", str_replace(__FILE__, "F", $e->getMessage()), "\n"; }
+}
+echo f(true, "xyz", 0), f(true, 7, 1), f(true, "ab", 2), f(true, 1.5, 3), f(true, "abcd", 4), f(true, "x", 5), f(true, 9, 6), f(true, "seven77", 7), "\n";
+"#,
+    );
+    assert!(output.success, "{}", output.stderr);
+    assert_eq!(output.stdout, "0=0: need_str(): Argument #1 ($s) must be of type string, array given, called in F on line 9\n1=1: need_int(): Argument #1 ($n) must be of type int, array given, called in F on line 10\n2=2: K::m(): Argument #1 ($s) must be of type string, array given, called in F on line 11\n3=3: K::sm(): Argument #1 ($f) must be of type float, array given, called in F on line 12\n4=4: K::__construct(): Argument #1 ($s) must be of type string, array given, called in F on line 13\n5=5: need_str(): Argument #1 ($s) must be of type string, array given, called in F on line 14\n6=6: need_int(): Argument #1 ($n) must be of type int, array given, called in F on line 15\n7=7: need_str(): Argument #1 ($s) must be of type string, array given, called in F on line 16\n3721.54197\n");
     assert!(output.stderr.contains("leak summary: clean"), "{}", output.stderr);
 }

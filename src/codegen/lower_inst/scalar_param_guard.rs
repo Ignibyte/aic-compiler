@@ -18,6 +18,8 @@
 //!   deprecation, a float outside the int range and every other string throw).
 //! - Registers are free to clobber: later instructions reload their operands, and the only
 //!   value the instruction leaves is its own result.
+//! - A `c` mode flag marks a complete message (`Typed local $t expects int`, a declared scalar
+//!   local's refusal): the throw uses it as is, without the refused value's type name.
 //! - Descriptor invokers (calls through a callable value) have no `FunctionContext`; their
 //!   coercive `int`/`float` binding calls the module helpers `emit_invoker_numeric_param_helpers`
 //!   emits once from this same conversion code.
@@ -119,16 +121,18 @@ pub(in crate::codegen::lower_inst) fn lower_scalar_param_guard(
         .ok_or_else(|| CodegenIrError::unsupported(format!("unknown scalar_param_guard mode {mode}")))?;
     let (prefix, suffix) = (prefix.to_string(), suffix.to_string());
     let numeric = mode.chars().next().and_then(numeric_mode);
-    // A trailing `r`: the operand is an owned temporary no cleanup root covers, so the
-    // refusal releases it before throwing.
-    let release = mode.chars().nth(1) == Some('r');
+    // Flags after the mode letter. `r`: the operand is an owned temporary no cleanup root
+    // covers, so the refusal releases it before throwing. `c`: `prefix` is the complete message.
+    let flags: String = mode.chars().skip(1).collect();
+    let release = flags.contains('r');
+    let complete = flags.contains('c');
 
     // Constant folding can retype the operand under the guard; a raw value is decided now.
     let loaded = ctx.load_value_to_result(value)?.codegen_repr();
     if !matches!(loaded, PhpType::Mixed | PhpType::Union(_)) {
         if rule.accepts_static(&loaded) {
             if let Some((target, _)) = numeric {
-                emit_static_numeric_conversion(ctx, &loaded, target, &prefix, &suffix);
+                emit_static_numeric_conversion(ctx, &loaded, target, &prefix, &suffix, complete);
                 return store_if_result(ctx, inst);
             }
             return Ok(());
@@ -143,7 +147,7 @@ pub(in crate::codegen::lower_inst) fn lower_scalar_param_guard(
             PhpType::Callable => "Closure",
             _ => "object",
         };
-        super::exceptions::emit_type_error(ctx, &format!("{prefix}{given}{suffix}"));
+        super::exceptions::emit_type_error(ctx, &refusal_message(&prefix, given, &suffix, complete));
         return Ok(());
     }
 
@@ -154,7 +158,7 @@ pub(in crate::codegen::lower_inst) fn lower_scalar_param_guard(
         ctx.emitter.label(&done);
         ctx.emit_cold_path(|ctx| {
             ctx.emitter.label(&cold);
-            emit_numeric_cold_check(ctx, inst, value, target, strict, &done, &prefix, &suffix, release)
+            emit_numeric_cold_check(ctx, inst, value, target, strict, &done, &prefix, &suffix, release, complete)
         })?;
         return store_if_result(ctx, inst);
     }
@@ -162,8 +166,14 @@ pub(in crate::codegen::lower_inst) fn lower_scalar_param_guard(
     ctx.emitter.label(&done);
     ctx.emit_cold_path(|ctx| {
         ctx.emitter.label(&cold);
-        emit_cold_check(ctx, inst, value, rule, &done, &prefix, &suffix, release)
+        emit_cold_check(ctx, inst, value, rule, &done, &prefix, &suffix, release, complete)
     })
+}
+
+/// Returns a refusal's message: `prefix` + the refused value's type name + `suffix`, or
+/// `prefix` alone when it is `complete`.
+fn refusal_message(prefix: &str, given: &str, suffix: &str, complete: bool) -> String {
+    if complete { prefix.to_string() } else { format!("{prefix}{given}{suffix}") }
 }
 
 /// Converts a raw scalar operand (left by a pass that retyped the guard's operand) to the
@@ -179,6 +189,7 @@ fn emit_static_numeric_conversion(
     target: Numeric,
     prefix: &str,
     suffix: &str,
+    complete: bool,
 ) {
     let refuse = ctx.next_label("scalar_param_guard_static_refuse");
     let done = ctx.next_label("scalar_param_guard_static_done");
@@ -218,7 +229,7 @@ fn emit_static_numeric_conversion(
     abi::emit_jump(ctx.emitter, &done);
     ctx.emitter.label(&refuse);
     let given = if matches!(loaded, PhpType::Str) { "string" } else { "float" };
-    super::exceptions::emit_type_error(ctx, &format!("{prefix}{given}{suffix}"));
+    super::exceptions::emit_type_error(ctx, &refusal_message(prefix, given, suffix, complete));
     ctx.emitter.label(&done);
 }
 
@@ -371,6 +382,7 @@ fn emit_numeric_cold_check(
     prefix: &str,
     suffix: &str,
     release: bool,
+    complete: bool,
 ) -> Result<()> {
     let null_label = ctx.next_label("scalar_param_guard_null");
     let refuse = ctx.next_label("scalar_param_guard_refuse");
@@ -455,12 +467,15 @@ fn emit_numeric_cold_check(
     ctx.emitter.label(&refuse);
     emit_unlink_operand_owners(ctx, protected.len());
     emit_rejected_type_name(ctx, value, &null_label)?;
-    emit_throw_with_name(ctx, prefix, suffix, if release { &inst.operands[1..] } else { &[] })?;
+    emit_throw_with_name(ctx, prefix, suffix, if release { &inst.operands[1..] } else { &[] }, complete)?;
     Ok(())
 }
 
 /// Links each owned operand, from a temporary stack slot, into the exception cleanup chain.
-fn emit_link_operand_owners(ctx: &mut FunctionContext<'_>, values: &[crate::ir::ValueId]) -> Result<()> {
+pub(in crate::codegen::lower_inst) fn emit_link_operand_owners(
+    ctx: &mut FunctionContext<'_>,
+    values: &[crate::ir::ValueId],
+) -> Result<()> {
     for value in values {
         let pointer = match ctx.load_value_to_result(*value)?.codegen_repr() {
             PhpType::Str => abi::string_result_regs(ctx.emitter).0,
@@ -574,6 +589,7 @@ fn emit_peeled_accept(ctx: &mut FunctionContext<'_>, rule: Rule, done: &str) {
 }
 
 /// Emits the cold path: peel, re-check, `Stringable` acceptance, then build and throw.
+#[allow(clippy::too_many_arguments)]
 fn emit_cold_check(
     ctx: &mut FunctionContext<'_>,
     inst: &Instruction,
@@ -583,6 +599,7 @@ fn emit_cold_check(
     prefix: &str,
     suffix: &str,
     release: bool,
+    complete: bool,
 ) -> Result<()> {
     let null_label = ctx.next_label("scalar_param_guard_null");
     let name_label = ctx.next_label("scalar_param_guard_name");
@@ -618,7 +635,7 @@ fn emit_cold_check(
     }
     ctx.emitter.label(&name_label);
     emit_rejected_type_name(ctx, value, &null_label)?;
-    emit_throw_with_name(ctx, prefix, suffix, if release { &inst.operands[1..] } else { &[] })?;
+    emit_throw_with_name(ctx, prefix, suffix, if release { &inst.operands[1..] } else { &[] }, complete)?;
     Ok(())
 }
 
@@ -656,7 +673,7 @@ fn emit_tag_not_equal_branch(ctx: &mut FunctionContext<'_>, tag: i64, target: &s
 /// Leaves PHP's name for the rejected value's type in the string result registers.
 ///
 /// `null_label` is entered for a null cell pointer; every path meets at the end.
-fn emit_rejected_type_name(
+pub(in crate::codegen::lower_inst) fn emit_rejected_type_name(
     ctx: &mut FunctionContext<'_>,
     value: crate::ir::ValueId,
     null_label: &str,
@@ -747,12 +764,15 @@ fn emit_word(ctx: &mut FunctionContext<'_>, word: &[u8]) {
 /// throws, and that exception must not escape while an owned message sits on the native stack,
 /// where nothing releases it. The type name does not depend on the operands (a type word, a
 /// class-table name, or the bridge's own copy for an eval-declared class), so it survives the
-/// release.
-fn emit_throw_with_name(
+/// release. Once the message is concatenated the name is freed: `__rt_heap_free_safe` frees
+/// the bridge copy and ignores the static type words and class-table names. A `complete`
+/// `prefix` is thrown as is: the name is only freed.
+pub(in crate::codegen::lower_inst) fn emit_throw_with_name(
     ctx: &mut FunctionContext<'_>,
     prefix: &str,
     suffix: &str,
     releases: &[crate::ir::ValueId],
+    complete: bool,
 ) -> Result<()> {
     let (ptr_reg, len_reg) = abi::string_result_regs(ctx.emitter);
     let (second_ptr, second_len) = match ctx.emitter.target.arch {
@@ -771,13 +791,28 @@ fn emit_throw_with_name(
             super::ownership::release_value_if_owned(ctx, *value)?;
         }
     }
+    if complete {
+        // -- a complete message names no type: free the name and throw the message as is --
+        abi::emit_load_temporary_stack_slot(ctx.emitter, abi::int_result_reg(ctx.emitter), 0);
+        abi::emit_call_label(ctx.emitter, "__rt_heap_free_safe");
+        abi::emit_release_temporary_stack(ctx.emitter, 16);
+        super::exceptions::emit_type_error(ctx, prefix);
+        return Ok(());
+    }
     // -- message: prefix . type name . suffix, persisted, then thrown as TypeError --
     let (prefix_label, prefix_len) = ctx.data.add_string(prefix.as_bytes());
     abi::emit_symbol_address(ctx.emitter, ptr_reg, &prefix_label);
     abi::emit_load_int_immediate(ctx.emitter, len_reg, prefix_len as i64);
-    abi::emit_pop_reg_pair(ctx.emitter, second_ptr, second_len);
+    abi::emit_load_temporary_stack_slot(ctx.emitter, second_ptr, 0);
+    abi::emit_load_temporary_stack_slot(ctx.emitter, second_len, 8);
     abi::emit_call_label(ctx.emitter, "__rt_concat");
     super::enums::emit_concat_current_string_with_static_suffix(ctx, suffix);
+    // -- the message no longer needs the name: free an eval bridge copy of it --
+    abi::emit_push_reg_pair(ctx.emitter, ptr_reg, len_reg);
+    abi::emit_load_temporary_stack_slot(ctx.emitter, abi::int_result_reg(ctx.emitter), 16);
+    abi::emit_call_label(ctx.emitter, "__rt_heap_free_safe");
+    abi::emit_pop_reg_pair(ctx.emitter, ptr_reg, len_reg);
+    abi::emit_release_temporary_stack(ctx.emitter, 16);
     abi::emit_call_label(ctx.emitter, "__rt_str_persist");
     super::enums::emit_throw_type_error_from_string_result(ctx);
     Ok(())

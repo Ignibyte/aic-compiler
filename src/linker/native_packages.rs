@@ -31,12 +31,19 @@ const BRIDGE_NATIVE_PACKAGES: &[(&str, &[&str])] = &[
     ("elephc_tidy", &["libtidy"]),
     // The bridge is a thin adapter over libgmp.
     ("elephc_gmp", &["gmp"]),
-    ("elephc_fileinfo", &["libmagic"]),
+    // The bridge is a thin adapter over libsodium.
+    ("elephc_sodium", &["libsodium"]),
+    // The bridge is a thin adapter over libmagic; libmagic's regex backend is the managed
+    // PCRE2 build, linked through the recipe's shim.
+    ("elephc_fileinfo", &["libmagic", "pcre2"]),
     // The cipher bridge declares libcrypto's provider/EVP symbols without
     // linking them; the package's zlib dependency supplies `libz.a` after it.
     ("elephc_openssl", &["openssl-crypto"]),
+    // The Intl bridge reaches ICU through the managed package's shim archive.
+    ("elephc_intl", &["icu"]),
     // The archive bridge is a thin FFI layer over libzip; the catalog splices in
     // its bzip2/xz/zlib/OpenSSL dependency chain.
+    ("elephc_pgsql", &["libpq"]),
     ("elephc_zip", &["libzip"]),
 ];
 

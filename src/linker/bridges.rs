@@ -56,6 +56,30 @@ pub(super) struct BridgeStaticlib {
 /// Every Elephc bridge known to discovery and CLI flag validation.
 pub(super) const BRIDGES: &[BridgeStaticlib] = &[
     BridgeStaticlib {
+        lib_name: "elephc_sysv",
+        env_var: "ELEPHC_SYSV_LIB_DIR",
+        crate_name: "elephc-sysv",
+        flag_name: "sysv",
+        whole_archive: false,
+        apple_frameworks: &[],
+        apple_libraries: &[],
+        needs_libdl: true,
+        php_extensions: &["sysvmsg", "sysvsem", "sysvshm"],
+        monitoring: MonitoringPolicy::GenericTiming,
+    },
+    BridgeStaticlib {
+        lib_name: "elephc_intl",
+        env_var: "ELEPHC_INTL_LIB_DIR",
+        crate_name: "elephc-intl",
+        flag_name: "intl",
+        whole_archive: false,
+        apple_frameworks: &[],
+        apple_libraries: &[],
+        needs_libdl: true,
+        php_extensions: &["intl"],
+        monitoring: MonitoringPolicy::GenericTiming,
+    },
+    BridgeStaticlib {
         lib_name: "elephc_tokenizer",
         env_var: "ELEPHC_TOKENIZER_LIB_DIR",
         crate_name: "elephc-tokenizer",
@@ -77,6 +101,42 @@ pub(super) const BRIDGES: &[BridgeStaticlib] = &[
         apple_libraries: &[],
         needs_libdl: true,
         php_extensions: &["fileinfo"],
+        monitoring: MonitoringPolicy::GenericTiming,
+    },
+    BridgeStaticlib {
+        lib_name: "elephc_ftp",
+        env_var: "ELEPHC_FTP_LIB_DIR",
+        crate_name: "elephc-ftp",
+        flag_name: "ftp",
+        whole_archive: false,
+        // Pure Rust: std sockets, libc and rustls with the ring provider. No framework,
+        // no system library and no managed native package.
+        apple_frameworks: &[],
+        apple_libraries: &[],
+        needs_libdl: true,
+        php_extensions: &["ftp"],
+        // Every command and transfer step is outgoing network work. FTP has no header
+        // that could carry a trace context.
+        monitoring: MonitoringPolicy::Io {
+            kind: IoKind::Network,
+            wait: WaitPolicy::Measured,
+            trace_context: TraceContextPolicy::NotApplicable,
+        },
+    },
+    BridgeStaticlib {
+        lib_name: "elephc_readline",
+        env_var: "ELEPHC_READLINE_LIB_DIR",
+        crate_name: "elephc-readline",
+        flag_name: "readline",
+        whole_archive: false,
+        // Pure Rust over libc's termios and signals. No framework, no system library and
+        // no managed native package.
+        apple_frameworks: &[],
+        apple_libraries: &[],
+        needs_libdl: true,
+        php_extensions: &["readline"],
+        // Waiting for a key press is idle time at a terminal, not I/O worth a typed
+        // event; the functions are timed like any other.
         monitoring: MonitoringPolicy::GenericTiming,
     },
     BridgeStaticlib {
@@ -103,6 +163,22 @@ pub(super) const BRIDGES: &[BridgeStaticlib] = &[
         // The TLS bridge implements PHP's OpenSSL-backed stream crypto surface.
         php_extensions: &["openssl"],
         monitoring: MonitoringPolicy::GenericTiming,
+    },
+    BridgeStaticlib {
+        lib_name: "elephc_pgsql",
+        env_var: "ELEPHC_PGSQL_LIB_DIR",
+        crate_name: "elephc-pgsql",
+        flag_name: "pgsql",
+        whole_archive: false,
+        apple_frameworks: &[],
+        apple_libraries: &[],
+        needs_libdl: true,
+        php_extensions: &["pgsql"],
+        monitoring: MonitoringPolicy::Io {
+            kind: IoKind::Database,
+            wait: WaitPolicy::Measured,
+            trace_context: TraceContextPolicy::NotApplicable,
+        },
     },
     BridgeStaticlib {
         lib_name: "elephc_pdo",
@@ -202,6 +278,33 @@ pub(super) const BRIDGES: &[BridgeStaticlib] = &[
         needs_libdl: true,
         // The uri bridge implements PHP 8.5's always-compiled `uri` extension.
         php_extensions: &["uri"],
+        monitoring: MonitoringPolicy::GenericTiming,
+    },
+    BridgeStaticlib {
+        lib_name: "elephc_sodium",
+        env_var: "ELEPHC_SODIUM_LIB_DIR",
+        crate_name: "elephc-sodium",
+        flag_name: "sodium",
+        whole_archive: false,
+        apple_frameworks: &[],
+        apple_libraries: &[],
+        needs_libdl: true,
+        // The bridge is a thin adapter over libsodium (the managed `libsodium`
+        // catalog package) and owns PHP's procedural `sodium` extension surface.
+        php_extensions: &["sodium"],
+        monitoring: MonitoringPolicy::GenericTiming,
+    },
+    BridgeStaticlib {
+        lib_name: "elephc_password",
+        env_var: "ELEPHC_PASSWORD_LIB_DIR",
+        crate_name: "elephc-password",
+        flag_name: "password",
+        whole_archive: false,
+        apple_frameworks: &[],
+        apple_libraries: &[],
+        needs_libdl: true,
+        // Core `password_*` bcrypt provider; no managed native package.
+        php_extensions: &[],
         monitoring: MonitoringPolicy::GenericTiming,
     },
     BridgeStaticlib {
@@ -333,6 +436,20 @@ pub(super) const BRIDGES: &[BridgeStaticlib] = &[
         monitoring: MonitoringPolicy::GenericTiming,
     },
     BridgeStaticlib {
+        lib_name: "elephc_proc",
+        env_var: "ELEPHC_PROC_LIB_DIR",
+        crate_name: "elephc-proc",
+        flag_name: "proc",
+        whole_archive: false,
+        apple_frameworks: &[],
+        apple_libraries: &[],
+        needs_libdl: false,
+        // `proc_open()` and its family belong to PHP's always-present `standard`
+        // extension, so linking this bridge reports no extension of its own.
+        php_extensions: &[],
+        monitoring: MonitoringPolicy::GenericTiming,
+    },
+    BridgeStaticlib {
         lib_name: "elephc_xml",
         env_var: "ELEPHC_XML_LIB_DIR",
         crate_name: "elephc-xml",
@@ -451,6 +568,20 @@ pub(super) const BRIDGES: &[BridgeStaticlib] = &[
         // The engine hosted PECL/PIE extensions run on; the extensions themselves
         // report their own names.
         php_extensions: &[],
+        monitoring: MonitoringPolicy::GenericTiming,
+    },
+    BridgeStaticlib {
+        lib_name: "elephc_ffi",
+        env_var: "ELEPHC_FFI_LIB_DIR",
+        crate_name: "elephc-ffi",
+        flag_name: "ffi",
+        whole_archive: false,
+        apple_frameworks: &[],
+        apple_libraries: &[],
+        needs_libdl: true,
+        // The bridge implements PHP's ext/ffi declaration parser, CData/CType model,
+        // and dynamic C calls; the libffi sources are compiled into the archive.
+        php_extensions: &["ffi"],
         monitoring: MonitoringPolicy::GenericTiming,
     },
 ];
@@ -871,6 +1002,23 @@ impl BridgeStaticlib {
             return self.validate_override_archive(&self.archive_filename(), Path::new(&env_dir));
         }
         if let Some(archive) = self.find_archive() {
+            // `cargo test` builds the FFI archive with the `php-src-fixtures` feature, and Cargo
+            // writes both feature profiles to the same filename. A later ordinary compile in
+            // this checkout would otherwise link the test-only `zend_test` shims into a user
+            // binary. Rebuild without the feature unless this process is a test/CI run that
+            // deliberately wants them.
+            if self.lib_name == "elephc_ffi"
+                && std::env::var_os("ELEPHC_TEST_PREBUILT_BRIDGES").is_none()
+                && std::env::var_os("ELEPHC_FFI_FIXTURES").is_none()
+                && ffi_archive_has_fixture_symbol(&archive)
+            {
+                if let Some(workspace) = self.find_workspace() {
+                    self.build_staticlib(&workspace);
+                    if let Some(rebuilt) = self.find_archive() {
+                        return self.validate_archive(rebuilt);
+                    }
+                }
+            }
             if self.lib_name == "elephc_pdo"
                 && super::pdo::profile_selected()
                 && self.claim_rebuild_attempt()
@@ -1513,6 +1661,14 @@ fn rebuild_replaces(archive: &Path, output_dir: &Path) -> bool {
     }
 }
 
+/// Returns whether an FFI archive carries the test-only `php-src-fixtures` symbols.
+fn ffi_archive_has_fixture_symbol(path: &Path) -> bool {
+    const MARKER: &[u8] = b"elephc_ffi_bug79096";
+    std::fs::read(path)
+        .map(|bytes| bytes.windows(MARKER.len()).any(|window| window == MARKER))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1541,6 +1697,19 @@ mod tests {
                 bridge.lib_name
             );
         }
+    }
+
+    /// The stale FFI archive guard recognizes the test-only fixture symbol in an archive.
+    #[test]
+    fn ffi_archive_fixture_marker_is_detected() {
+        let dir = scratch("ffi_fixture_marker");
+        let with = dir.join("with.a");
+        let without = dir.join("without.a");
+        std::fs::write(&with, b"prefix elephc_ffi_bug79096 suffix").expect("write marker archive");
+        std::fs::write(&without, b"ordinary archive").expect("write clean archive");
+        assert!(ffi_archive_has_fixture_symbol(&with));
+        assert!(!ffi_archive_has_fixture_symbol(&without));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Creates an empty directory unique across parallel test threads.
@@ -2326,6 +2495,8 @@ mod tests {
         assert_eq!(php_extensions_for_lib("elephc_crypto"), ["hash"]);
         assert_eq!(php_extensions_for_lib("elephc_bcmath"), ["bcmath"]);
         assert_eq!(php_extensions_for_lib("elephc_gmp"), ["gmp"]);
+        assert_eq!(bridge_lib_for_flag("sysv"), Some("elephc_sysv"));
+        assert_eq!(php_extensions_for_lib("elephc_sysv"), ["sysvmsg", "sysvsem", "sysvshm"]);
         assert_eq!(php_extensions_for_lib("elephc_random"), ["random"]);
         assert_eq!(php_extensions_for_lib("elephc_phar"), ["Phar"]);
         assert_eq!(php_extensions_for_lib("elephc_image"), ["gd"]);
@@ -2388,7 +2559,8 @@ mod tests {
                 LinkItem::StaticArchive { .. }
                 | LinkItem::NamedLibrary { .. }
                 | LinkItem::SearchPath(_)
-                | LinkItem::Framework(_) => None,
+                | LinkItem::Framework(_)
+                | LinkItem::UndefinedSymbol { .. } => None,
             })
             .collect();
 

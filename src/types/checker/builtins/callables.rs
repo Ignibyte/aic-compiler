@@ -161,10 +161,14 @@ pub(crate) fn array_key_type(arr_ty: &PhpType) -> PhpType {
 pub(crate) fn contextual_callback_arg_positions(builtin_name: &str) -> &'static [usize] {
     match crate::names::php_symbol_key(builtin_name.trim_start_matches('\\')).as_str() {
         "array_map" => &[0],
-        "array_all" | "array_any" | "array_filter" | "array_find" | "array_reduce"
+        "array_all" | "array_any" | "array_filter" | "array_find" | "array_find_key"
+        | "array_reduce"
         | "array_walk" | "array_walk_recursive" | "preg_replace_callback" | "uasort"
         | "uksort" | "usort" | "mb_ereg_replace_callback" => &[1],
-        "array_udiff" | "array_uintersect" => &[2],
+        "array_udiff" | "array_uintersect" | "array_diff_ukey" | "array_intersect_ukey"
+        | "array_diff_uassoc" | "array_intersect_uassoc" | "array_udiff_assoc"
+        | "array_uintersect_assoc" => &[2],
+        "array_udiff_uassoc" | "array_uintersect_uassoc" => &[2, 3],
         // The xml handler setters type an unannotated handler closure from the SAX event it
         // receives (`crate::builtins::xml::handler_setters`); `xml_set_element_handler()`
         // takes the start and end handlers, the other eight take one handler.
@@ -287,7 +291,7 @@ pub(crate) fn check_array_walk_callback_builtin_call(
     env: &TypeEnv,
     label: &str,
 ) -> Result<PhpType, CompileError> {
-    let callback_arg_types = array_walk_callback_arg_types(checker, arr_ty, callback);
+    let callback_arg_types = array_walk_callback_arg_types(checker, arr_ty, callback, env);
     let writable_mixed_value = arr_ty.is_php_array();
     checker.with_internal_callback_binding(|checker| {
         check_array_callback_builtin_call_in_engine_frame(
@@ -314,11 +318,16 @@ fn check_array_callback_builtin_call_in_engine_frame(
     writable_mixed_value: bool,
 ) -> Result<PhpType, CompileError> {
     let mut callback_env = env.clone();
+    let first_param_by_ref = callback_first_param_is_by_ref(checker, callback, env);
     let callback_args = callback_arg_types
         .iter()
         .enumerate()
         .map(|(index, ty)| {
-            if index == 0
+            if index == 0 && first_param_by_ref {
+                // A by-reference parameter rejects the integer/string literals used for
+                // by-value probes, and an untyped `&$value` needs mixed storage.
+                writable_mixed_callback_dummy_arg(index, span, &mut callback_env)
+            } else if index == 0
                 && writable_mixed_value
                 && *ty == PhpType::Mixed
             {
@@ -907,6 +916,10 @@ fn resolve_static_receiver_class(
         StaticReceiver::Named(name) => resolve_class_name(checker, name.as_str())
             .map(str::to_string)
             .ok_or_else(|| CompileError::new(span, &format!("Undefined class: {}", name))),
+        StaticReceiver::Dynamic(_) => Err(CompileError::new(
+            span,
+            "Dynamic class access is not supported for a class constant",
+        )),
         StaticReceiver::Self_ | StaticReceiver::Static => checker
             .current_class
             .clone()
@@ -1088,6 +1101,24 @@ fn check_callback_builtin_call_in_engine_frame(
     }
 
     if let ExprKind::StringLiteral(cb_name) = &callback.kind {
+        // PHP's `'Class::method'` names the static method `['Class', 'method']` names, and
+        // the EIR lowering already binds it (`resolve_static_string_callable`). Checking it
+        // as that pair keeps the two spellings on one path instead of reporting the string
+        // as an undefined function.
+        if let Some((class, method)) = cb_name.rsplit_once("::") {
+            if !class.is_empty() && !method.is_empty() {
+                let pair = Expr::new(
+                    ExprKind::ArrayLiteral(vec![
+                        Expr::new(ExprKind::StringLiteral(class.to_string()), callback.span),
+                        Expr::new(ExprKind::StringLiteral(method.to_string()), callback.span),
+                    ]),
+                    callback.span,
+                );
+                return check_callback_builtin_call_in_engine_frame(
+                    checker, &pair, callback_args, span, env, label,
+                );
+            }
+        }
         // A marked failed body is walked again before the descriptor promotion below
         // re-resolves the signature, so the promotion starts from the settled one.
         checker.rewalk_marked_callable_target(cb_name, callback_args, span, env)?;
@@ -1183,11 +1214,15 @@ fn check_callback_builtin_call_in_engine_frame(
     }
 
     let callback_ty = checker.infer_type(callback, env)?;
-    if (matches!(label, "array_map() callback" | "array_filter() callback") || is_keyed_array_predicate_callback(label))
+    if (matches!(label, "array_map() callback" | "array_filter() callback")
+        || is_keyed_array_predicate_callback(label)
+        || is_set_comparator_callback(label))
         && matches!(callback_ty.codegen_repr(), PhpType::Mixed | PhpType::Callable | PhpType::Void)
     {
         // Boxed array reads erase callable signatures. The map runtime resolves
-        // these values and validates the selected target's argument contract.
+        // these values and validates the selected target's argument contract. The set
+        // comparators normalize the value into a descriptor the same way, which is also
+        // what a `callable` parameter no caller has bound yet needs.
         checker.record_unresolved_callee_argument_aliases(callback_args);
         for arg in callback_args {
             checker.infer_type(arg, env)?;
@@ -1220,7 +1255,7 @@ fn check_callback_builtin_call_in_engine_frame(
 
 /// Returns true when a callback builtin can resolve string callbacks at runtime.
 fn callback_builtin_allows_runtime_string_descriptor(label: &str) -> bool {
-    is_keyed_array_predicate_callback(label) || matches!(
+    is_keyed_array_predicate_callback(label) || is_set_comparator_callback(label) || matches!(
         label,
         "array_map() callback"
             | "array_filter() callback"
@@ -1235,7 +1270,7 @@ fn callback_builtin_allows_runtime_string_descriptor(label: &str) -> bool {
 
 /// Returns true when a callback builtin has codegen support for runtime-selected callable arrays.
 fn callback_builtin_allows_runtime_callable_array(label: &str) -> bool {
-    is_keyed_array_predicate_callback(label) || matches!(
+    is_keyed_array_predicate_callback(label) || is_set_comparator_callback(label) || matches!(
         label,
         "array_map() callback"
             | "array_filter() callback"
@@ -1247,6 +1282,14 @@ fn callback_builtin_allows_runtime_callable_array(label: &str) -> bool {
             | "uasort() callback"
             | "iterator_apply() callback"
     )
+}
+
+/// Identifies the comparators of `array_udiff()`, `array_uintersect()` and their key-aware
+/// relatives: `crate::builtins::array::set_comparator::check` labels them `<name>() comparator`
+/// and `<name>() key comparator`. Their lowering normalizes any callable value into a
+/// descriptor at run time, so a comparator needs no static signature.
+fn is_set_comparator_callback(label: &str) -> bool {
+    label.ends_with("() comparator") || label.ends_with("() key comparator")
 }
 
 /// Identifies callback sites backed by the keyed, boxed predicate invoker.
@@ -2083,10 +2126,15 @@ fn array_walk_callback_arg_types(
     checker: &Checker,
     arr_ty: &PhpType,
     callback: &Expr,
+    env: &TypeEnv,
 ) -> Vec<PhpType> {
     let elem_ty = array_element_type(arr_ty);
-    if callback_declares_at_least_two_params(checker, callback) {
+    if callback_declares_at_least_two_params(checker, callback, env) {
         vec![elem_ty, array_key_type(arr_ty)]
+    } else if matches!(&callback.kind, ExprKind::Closure { params, .. } if params.is_empty()) {
+        // PHP passes the value/key, but a zero-parameter closure ignores them; invoking it with
+        // no arguments keeps the compiler's surplus-argument rule out of the way.
+        Vec::new()
     } else {
         vec![elem_ty]
     }
@@ -2096,31 +2144,134 @@ fn array_walk_callback_arg_types(
 ///
 /// Literal closures and already-resolved callable variables expose their declared arity. Other
 /// runtime-selected shapes keep the single-parameter contract the checker can prove here.
-fn callback_declares_at_least_two_params(checker: &Checker, callback: &Expr) -> bool {
+fn callback_declares_at_least_two_params(
+    checker: &Checker,
+    callback: &Expr,
+    env: &TypeEnv,
+) -> bool {
     match &callback.kind {
         ExprKind::Closure { params, .. } => params.len() >= 2,
         ExprKind::Variable(name) => checker
             .callable_sigs
             .get(name)
             .is_some_and(callback_signature_accepts_walk_key),
-        ExprKind::StringLiteral(name) => {
-            let canonical = checker
-                .canonical_function_name_folded(name.as_str())
-                .unwrap_or_else(|| name.trim_start_matches('\\').to_string());
-            checker
-                .functions
-                .get(canonical.as_str())
-                .is_some_and(callback_signature_accepts_walk_key)
-                || checker
-                    .fn_decls
-                    .get(canonical.as_str())
-                    .is_some_and(|decl| decl.params.len() >= 2 || decl.variadic.is_some())
+        ExprKind::StringLiteral(name) => user_callback_accepts_walk_key(checker, name),
+        ExprKind::FirstClassCallable(CallableTarget::Function(name)) => {
+            user_callback_accepts_walk_key(checker, name.as_str())
         }
+        ExprKind::FirstClassCallable(target) => first_class_method_signature(checker, target, env)
+            .is_some_and(callback_signature_accepts_walk_key),
         ExprKind::Assignment { value, .. } => {
-            callback_declares_at_least_two_params(checker, value)
+            callback_declares_at_least_two_params(checker, value, env)
         }
         _ => false,
     }
+}
+
+/// Reports whether a named user callback consumes the walk key, ignoring ASCII case.
+fn user_callback_accepts_walk_key(checker: &Checker, name: &str) -> bool {
+    let canonical = checker
+        .canonical_function_name_folded(name)
+        .unwrap_or_else(|| name.trim_start_matches('\\').to_string());
+    checker
+        .functions
+        .get(canonical.as_str())
+        .is_some_and(callback_signature_accepts_walk_key)
+        || checker
+            .fn_decls
+            .get(canonical.as_str())
+            .is_some_and(|decl| decl.params.len() >= 2 || decl.variadic.is_some())
+}
+
+/// Reports whether the callback assigns through its first parameter.
+fn callback_first_param_is_by_ref(checker: &Checker, callback: &Expr, env: &TypeEnv) -> bool {
+    match &callback.kind {
+        ExprKind::Closure { params, .. } => {
+            params.first().is_some_and(|(_, _, _, by_ref)| *by_ref)
+        }
+        ExprKind::StringLiteral(name) => user_callback_first_param_is_by_ref(checker, name),
+        ExprKind::FirstClassCallable(CallableTarget::Function(name)) => {
+            user_callback_first_param_is_by_ref(checker, name.as_str())
+        }
+        ExprKind::FirstClassCallable(target) => first_class_method_signature(checker, target, env)
+            .is_some_and(|sig| sig.ref_params.first().copied().unwrap_or(false)),
+        ExprKind::Variable(name) => checker
+            .callable_sigs
+            .get(name)
+            .is_some_and(|sig| sig.ref_params.first().copied().unwrap_or(false)),
+        _ => false,
+    }
+}
+
+/// Returns the method signature of a static or instance first-class callable.
+fn first_class_method_signature<'a>(
+    checker: &'a Checker,
+    target: &CallableTarget,
+    env: &TypeEnv,
+) -> Option<&'a FunctionSig> {
+    match target {
+        CallableTarget::StaticMethod { receiver, method } => {
+            let StaticReceiver::Named(class_name) = receiver else {
+                return None;
+            };
+            class_method_signature(checker, class_name.as_str(), method, true)
+        }
+        CallableTarget::Method { object, method } => {
+            let ExprKind::Variable(name) = &object.kind else {
+                return None;
+            };
+            let PhpType::Object(class_name) = env.get(name)?.codegen_repr() else {
+                return None;
+            };
+            class_method_signature(checker, &class_name, method, false)
+        }
+        CallableTarget::Function(_) => None,
+    }
+}
+
+/// Looks up a class method, preferring static methods for `Class::method(...)`.
+fn class_method_signature<'a>(
+    checker: &'a Checker,
+    class_name: &str,
+    method: &str,
+    prefer_static: bool,
+) -> Option<&'a FunctionSig> {
+    let requested = class_name.trim_start_matches('\\');
+    let class_info = checker.classes.get(requested).or_else(|| {
+        let folded = php_symbol_key(requested);
+        checker
+            .classes
+            .iter()
+            .find(|(name, _)| php_symbol_key(name) == folded)
+            .map(|(_, info)| info)
+    })?;
+    let method_key = php_symbol_key(method);
+    if prefer_static {
+        class_info
+            .static_methods
+            .get(&method_key)
+            .or_else(|| class_info.methods.get(&method_key))
+    } else {
+        class_info
+            .methods
+            .get(&method_key)
+            .or_else(|| class_info.static_methods.get(&method_key))
+    }
+}
+
+/// Reports whether a named user function assigns through its first parameter.
+fn user_callback_first_param_is_by_ref(checker: &Checker, name: &str) -> bool {
+    let canonical = checker
+        .canonical_function_name_folded(name)
+        .unwrap_or_else(|| name.trim_start_matches('\\').to_string());
+    checker
+        .functions
+        .get(canonical.as_str())
+        .is_some_and(|sig| sig.ref_params.first().copied().unwrap_or(false))
+        || checker
+            .fn_decls
+            .get(canonical.as_str())
+            .is_some_and(|decl| decl.ref_params.first().copied().unwrap_or(false))
 }
 
 /// Reports whether a resolved callable signature can consume the walk key argument.

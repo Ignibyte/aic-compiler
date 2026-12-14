@@ -7,12 +7,91 @@
 //! Key details:
 //! - Directive names derive from neutral catalogs; public declaration guards remain with each prelude.
 //! - Extension filters use exact lowercase names, and combined enumeration sorts all keys.
-//! - `memory_limit` is the one MUTABLE Core directive: `ini_get()` answers the raw configured
+//! - `memory_limit` uses the allocator ceiling and `error_reporting` uses the process diagnostic mask.
+//! - `include_path` is the native directive behind `get_include_path()`; `ini_set()` and
+//!   `ini_restore()` move it through the internal `__elephc_ini_set_include_path`.
+//!   For the memory limit, `ini_get()` answers the raw configured
 //!   string from a hidden static store and `ini_set()` moves both that string and the live
 //!   allocator ceiling (`_heap_limit`) through `__elephc_set_memory_limit`.
 
-use crate::{parser::ast::{BinOp, CastType, Expr, Stmt, TypeExpr}, synthetic_class::*};
+use crate::{parser::ast::{BinOp, CastType, CType, Expr, Stmt, StmtKind, TypeExpr}, synthetic_class::*};
+use crate::codegen_support::runtime::REPORTING_TEXT_INVALIDATED;
+use crate::synthetic_class::{e_index, s_break, s_for};
 use elephc_builtin_contract::mbstring_abi::ini::{catalog, core, INI_GET, INI_SET, INI_RESTORE, INI_GET_ALL};
+
+/// Publishes the live `display_errors` mode after a successful Core INI set.
+///
+/// The diagnostic writer reads `_rt_display_errors`, not the Core INI store, so an
+/// `ini_set('display_errors', …)` that only moved the recorded string left every later
+/// warning on the compile-time mode. This arm mirrors php's parser: `on`/`yes`/`true`/
+/// `stdout` enable the output layer, `stderr` selects the diagnostic stream, a leading
+/// decimal number selects the wrapping byte mode, and anything past `2` stays enabled.
+fn display_errors_set_arm(call: Expr) -> Stmt {
+    let text = e_var("__elephc_display_errors_text");
+    let mode = e_var("__elephc_display_errors_mode");
+    let on = ["on", "yes", "true", "stdout"].into_iter().map(|name| {
+        e_binop(text.clone(), BinOp::StrictEq, e_str(name))
+    }).reduce(|left, right| e_binop(left, BinOp::Or, right)).expect("display_errors modes");
+    let index = e_var("__elephc_display_errors_index");
+    let byte = e_var("__elephc_display_errors_byte");
+    let numeric = vec![
+        s_assign("__elephc_display_errors_text", e_call("ltrim", vec![text.clone()])),
+        s_for(
+            Some(s_assign("__elephc_display_errors_index", e_int(0))),
+            Some(e_binop(index.clone(), BinOp::Lt, e_call("strlen", vec![text.clone()]))),
+            Some(s_assign("__elephc_display_errors_index", e_binop(index.clone(), BinOp::Add, e_int(1)))),
+            vec![
+                s_assign("__elephc_display_errors_byte", e_index(text.clone(), index.clone())),
+                s_if(
+                    e_binop(e_binop(byte.clone(), BinOp::Lt, e_str("0")), BinOp::Or, e_binop(byte.clone(), BinOp::Gt, e_str("9"))),
+                    vec![s_break(1)],
+                    vec![],
+                    None,
+                ),
+                s_assign("__elephc_display_errors_mode", e_binop(
+                    e_binop(
+                        e_binop(mode.clone(), BinOp::Mul, e_int(10)),
+                        BinOp::Add,
+                        e_cast(CastType::Int, byte.clone()),
+                    ),
+                    BinOp::BitAnd,
+                    e_int(255),
+                )),
+            ],
+        ),
+        s_if(
+            e_binop(mode.clone(), BinOp::Gt, e_int(2)),
+            vec![s_assign("__elephc_display_errors_mode", e_int(1))],
+            vec![],
+            None,
+        ),
+    ];
+    s_if(
+        e_binop(e_var("option"), BinOp::StrictEq, e_str("display_errors")),
+        vec![
+            s_assign("__elephc_previous_display_errors", call),
+            s_if(
+                e_binop(e_var("__elephc_previous_display_errors"), BinOp::StrictNotEq, e_bool(false)),
+                vec![
+                    s_assign("__elephc_display_errors_text", e_call("strtolower", vec![e_cast(CastType::String, e_var("value"))])),
+                    s_assign("__elephc_display_errors_mode", e_int(0)),
+                    s_if(
+                        on,
+                        vec![s_assign("__elephc_display_errors_mode", e_int(1))],
+                        vec![(e_binop(text.clone(), BinOp::StrictEq, e_str("stderr")), vec![s_assign("__elephc_display_errors_mode", e_int(2))])],
+                        Some(numeric),
+                    ),
+                    s_expr(e_call("__elephc_set_display_errors", vec![mode])),
+                ],
+                vec![],
+                None,
+            ),
+            s_return(e_var("__elephc_previous_display_errors")),
+        ],
+        vec![],
+        None,
+    )
+}
 
 /// Routes a known shared directive before the existing session/opcache fallback.
 pub(crate) fn directive(operation: u32) -> Stmt {
@@ -22,11 +101,115 @@ pub(crate) fn directive(operation: u32) -> Stmt {
     let value = if operation == INI_SET { e_cast(CastType::String, e_var("value")) } else { e_str("") };
     let call = e_call("__elephc_shared_ini", vec![e_int(i64::from(operation)), e_var("option"), value, e_bool(false)]);
     let body = match operation {
-        INI_GET | INI_SET => vec![s_return(call)],
-        INI_RESTORE => vec![s_expr(call), s_return_void()],
+        INI_GET => vec![s_return(call)],
+        INI_SET => vec![
+            display_errors_set_arm(call.clone()),
+            // Evaluate the set before syncing: the shared store must hold the new value
+            // when `open_basedir_sync_arm` reads it back for the zip global.
+            s_assign("__elephc_shared_ini_previous", call),
+            open_basedir_sync_arm(),
+            s_return(e_var("__elephc_shared_ini_previous")),
+        ],
+        INI_RESTORE => vec![s_expr(call), open_basedir_sync_arm(), s_return_void()],
         _ => unreachable!("single-directive INI operation"),
     };
-    s_if(condition, body, vec![], None)
+    s_if(
+        e_binop(e_var("option"), BinOp::StrictEq, e_str("error_reporting")),
+        error_reporting_directive(operation),
+        vec![
+            (e_binop(e_var("option"), BinOp::StrictEq, e_str("include_path")), include_path_directive(operation)),
+            (condition, body),
+        ],
+        None,
+    )
+}
+
+/// Routes `include_path` to the native directive behind `get_include_path()`.
+///
+/// `ini_set()` goes through the internal setter, which stores a value holding a NUL byte as
+/// php-src does, where `set_include_path()` throws. `ini_restore()` reinstalls the startup
+/// value baked from `--ini` / `elephc.toml`.
+fn include_path_directive(operation: u32) -> Vec<Stmt> {
+    match operation {
+        INI_GET => vec![s_return(e_call("get_include_path", vec![]))],
+        INI_SET => vec![s_return(e_call(
+            "__elephc_ini_set_include_path",
+            vec![e_cast(CastType::String, e_var("value"))],
+        ))],
+        INI_RESTORE => vec![
+            s_expr(e_call(
+                "__elephc_ini_set_include_path",
+                vec![e_str(&crate::codegen_support::startup_include_path())],
+            )),
+            s_return_void(),
+        ],
+        _ => unreachable!("single-directive INI operation"),
+    }
+}
+
+/// Routes the Core directive to the same severity mask used by diagnostics and error_reporting().
+/// The raw INI spelling survives a set until a direct call changes the effective mask.
+fn error_reporting_directive(operation: u32) -> Vec<Stmt> {
+    let raw = "__elephc_ini_reporting_raw";
+    let mut body = vec![
+        s_global(raw),
+        s_global(REPORTING_TEXT_INVALIDATED),
+        s_assign("__elephc_reporting_text", e_ternary(
+            e_var(REPORTING_TEXT_INVALIDATED),
+            e_cast(CastType::String, e_call("error_reporting", vec![])),
+            e_cast(CastType::String, e_var(raw)),
+        )),
+    ];
+    match operation {
+        INI_SET => {
+            body.push(s_assign(raw, e_cast(CastType::String, e_var("value"))));
+            body.push(s_expr(e_call("error_reporting", vec![e_cast(CastType::Int, e_var(raw))])));
+            body.push(s_assign(REPORTING_TEXT_INVALIDATED, e_int(0)));
+        }
+        INI_RESTORE => {
+            body.push(s_expr(e_call("error_reporting", vec![e_const("E_ALL")])));
+            body.push(s_assign(raw, e_null()));
+            body.push(s_assign(REPORTING_TEXT_INVALIDATED, e_int(0)));
+            body.push(s_return_void());
+            return body;
+        }
+        INI_GET => {}
+        _ => unreachable!("single-directive INI operation"),
+    }
+    body.push(s_return(e_var("__elephc_reporting_text")));
+    body
+}
+
+/// Mirrors the shared `open_basedir` store into the global the zip prelude reads.
+///
+/// The zip surface performs its own `open_basedir` checks, and it reads the reserved
+/// `$__elephc_zip_open_basedir` global rather than the shared INI store (a zip-only program
+/// does not link the INI helper block). `ini_set()` and `ini_restore()` therefore sync that
+/// global after the shared store moves; reading it back also covers the configured startup
+/// value that `ini_restore()` restores.
+fn open_basedir_sync_arm() -> Stmt {
+    s_if(
+        e_binop(e_var("option"), BinOp::StrictEq, e_str("open_basedir")),
+        vec![
+            s_assign(
+                "__elephc_zip_open_basedir",
+                e_cast(
+                    CastType::String,
+                    e_call(
+                        "__elephc_shared_ini",
+                        vec![
+                            e_int(i64::from(INI_GET)),
+                            e_var("option"),
+                            e_str(""),
+                            e_bool(false),
+                        ],
+                    ),
+                ),
+            ),
+        ],
+        vec![],
+        None,
+    )
 }
 
 /// Returns the startup `memory_limit` text: the last `--ini memory_limit` override exactly as
@@ -72,6 +255,10 @@ pub(crate) fn memory_limit_state_decls(initial: &str) -> Vec<Stmt> {
         None => -1,
     };
     vec![
+        Stmt::new(StmtKind::ExternGlobalDecl {
+            name: REPORTING_TEXT_INVALIDATED.to_string(),
+            c_type: CType::Int,
+        }, crate::span::Span::synthetic()),
         function("__elephc_memory_limit_raw")
             .param_default("value", t_nullable(TypeExpr::Str), e_null())
             .param_default("update", TypeExpr::Bool, e_bool(false))
@@ -436,6 +623,19 @@ pub(crate) fn memory_limit_set(web: bool) -> Stmt {
     )
 }
 
+/// Builds `ini_alter()`, php-src's alias of `ini_set()`, answered by the injected `ini_set()`.
+pub(crate) fn alter_declaration() -> Stmt {
+    function("ini_alter")
+        .param("option", TypeExpr::Str)
+        .param(
+            "value",
+            t_union(vec![TypeExpr::Str, TypeExpr::Int, TypeExpr::Float, TypeExpr::Bool, TypeExpr::Void]),
+        )
+        .returns(t_union(vec![TypeExpr::Str, TypeExpr::False]))
+        .body(vec![s_return(e_call("ini_set", vec![e_var("option"), e_var("value")]))])
+        .build()
+}
+
 /// Handles mbstring's explicit extension filter before legacy unknown-module diagnostics.
 pub(crate) fn all_prefix() -> Vec<Stmt> {
     ["mbstring"].into_iter().map(|module| s_if(
@@ -498,13 +698,27 @@ pub(crate) fn all_result(legacy: Expr, details: bool) -> Vec<Stmt> {
     } else {
         e_call("__elephc_memory_limit_raw", vec![])
     };
+    // `include_path` moves at runtime too, through the native directive.
+    let include_path = e_cast(CastType::String, e_call("get_include_path", vec![]));
+    let include_path_row = if details {
+        e_array_assoc(vec![
+            (e_str("global_value"), e_str(&crate::codegen_support::startup_include_path())),
+            (e_str("local_value"), include_path),
+            (e_str("access"), e_int(7)),
+        ])
+    } else {
+        include_path
+    };
     body.push(s_if(
         e_binop(
             e_binop(e_var("extension"), BinOp::StrictEq, e_null()),
             BinOp::Or,
             e_binop(e_var("extension"), BinOp::StrictEq, e_str("core")),
         ),
-        vec![s_array_assign(&result, e_str("memory_limit"), memory_limit_row)],
+        vec![
+            s_array_assign(&result, e_str("memory_limit"), memory_limit_row),
+            s_array_assign(&result, e_str("include_path"), include_path_row),
+        ],
         vec![],
         None,
     ));

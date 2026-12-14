@@ -68,9 +68,18 @@ jobs:
           attempt: ${{ inputs.artifact-attempt }}
 
 
-      - name: Verify isolated native cache starts empty
+      - name: Cache native source archives
+        uses: ./.github/actions/cache-native-sources
+        with:
+          path: ${{ runner.temp }}/elephc-managed-native-cache/sources
+
+      - name: Verify isolated native cache has no artifacts yet
+        # Source tarballs may be restored above. Artifacts and locks must still
+        # be absent so this job builds and publishes them itself.
         shell: elephc-ci-shell {0}
-        run: test ! -e "$ELEPHC_NATIVE_CACHE"
+        run: |
+          test ! -e "$ELEPHC_NATIVE_CACHE/artifacts"
+          test ! -e "$ELEPHC_NATIVE_CACHE/locks"
 
       - name: Ensure cmake for the managed libzip build
         # The pinned CI image predates the Dockerfile's cmake entry, and the
@@ -342,6 +351,10 @@ jobs:
           grep -F 'A1: Notebook EUR 4.50' "$RUNNER_TEMP/simplexml.out"
           grep -F 'B2: Pencil EUR 1.20' "$RUNNER_TEMP/simplexml.out"
           grep -F 'Under EUR 2: Pencil' "$RUNNER_TEMP/simplexml.out"
+
+      - name: Compile and run pgsql against the locked libpq client
+        shell: elephc-ci-shell {0}
+        run: bash scripts/ci/test_pgsql_link.sh "${{ inputs.target }}"
 
       - name: Compile and run tidy through the production resolver
         # Exercises the chain every tests/codegen/tidy fixture also needs: the

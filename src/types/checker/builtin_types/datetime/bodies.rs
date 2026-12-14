@@ -53,54 +53,22 @@ use crate::synthetic_class::{
 };
 
 /// Reproduces `CONSTRUCT_SRC`.
+///
+/// The constructor parses a trailing timezone token through `__elephc_construct_state`, so a
+/// zone embedded in the string (`Europe/Rome`, `PST`, `+03:40`) wins over the process default
+/// exactly as in PHP. The microsecond component is split off first and stored separately.
 pub(super) fn construct() -> Vec<Stmt> {
     vec![
         s_prop_assign(e_this(), "microsecond", e_static_call("DateTime", "__elephc_extract_micros", vec![e_var("datetime")])),
         s_assign("datetime", e_static_call("DateTime", "__elephc_strip_micros", vec![e_var("datetime")])),
-        s_if(
-            e_binop(e_var("timezone"), BinOp::StrictEq, e_null()),
-            vec![
-                s_if(
-                    e_binop(e_var("datetime"), BinOp::StrictEq, e_str("now")),
-                    vec![
-                        s_prop_assign(e_this(), "timestamp", e_call("time", vec![])),
-                    ],
-                    vec![],
-                    Some(vec![
-                    s_assign("__ts", e_call("strtotime", vec![e_var("datetime")])),
-                    s_if(
-                        e_binop(e_var("__ts"), BinOp::StrictEq, e_bool(false)),
-                        vec![
-                            s_throw(e_new("DateMalformedStringException", vec![e_binop(e_binop(e_str("Failed to parse time string ("), BinOp::Concat, e_var("datetime")), BinOp::Concat, e_str(")"))])),
-                        ],
-                        vec![],
-                        None,
-                    ),
-                    s_prop_assign(e_this(), "timestamp", e_var("__ts")),
-                ]),
-                ),
-                s_prop_assign(e_this(), "timezone_name", e_call("date_default_timezone_get", vec![])),
-                // The default timezone is always a tz-database identifier, even when it is
-                // named `CET` or `GMT`.
-                s_prop_assign(e_this(), "__elephc_fixed_zone", e_bool(false)),
-            ],
-            vec![],
-            Some(restore_timezone("datetime", e_var("timezone"), true)),
-        ),
-        // A zone the string gives (an offset or `Z`, #350) is the object's zone, over the default
-        // and over a `$timezone` argument, as in PHP.
-        s_assign("__zone", e_static_call("DateTime", "__elephc_string_zone", vec![e_var("datetime")])),
-        s_if(
-            e_binop(e_var("__zone"), BinOp::StrictNotEq, e_str("")),
-            vec![
-                s_prop_assign(e_this(), "timezone_name", e_var("__zone")),
-                s_prop_assign(e_this(), "__elephc_fixed_zone", e_bool(true)),
-            ],
-            vec![],
-            None,
-        ),
+        s_assign("state", e_static_call("DateTime", "__elephc_construct_state", vec![e_var("datetime"), e_var("timezone")])),
+        s_prop_assign(e_this(), "timestamp", e_index(e_var("state"), e_int(0))),
+        s_prop_assign(e_this(), "timezone_name", e_index(e_var("state"), e_int(1))),
+        s_prop_assign(e_this(), "__elephc_fixed_zone", e_index(e_var("state"), e_int(3))),
+        s_prop_assign(e_this(), "__elephc_initialized", e_bool(true)),
     ]
 }
+
 
 /// Builds the expression that classifies a `DateTimeZone` name as a fixed abbreviation.
 ///
@@ -189,6 +157,7 @@ pub(super) fn restore_timezone(
             ),
         ),
         s_prop_assign(e_this(), "__elephc_fixed_zone", e_var("__fixed")),
+        s_prop_assign(e_this(), "__elephc_initialized", e_bool(true)),
     ]
 }
 
@@ -298,6 +267,7 @@ pub(super) fn restore_offset(datetime_var: &str, zone_var: &str) -> Vec<Stmt> {
         s_prop_assign(e_this(), "timestamp", e_var("__ts")),
         s_prop_assign(e_this(), "timezone_name", e_var(zone_var)),
         s_prop_assign(e_this(), "__elephc_fixed_zone", e_bool(true)),
+        s_prop_assign(e_this(), "__elephc_initialized", e_bool(true)),
     ]
 }
 
@@ -454,19 +424,7 @@ pub(super) fn abbr_offset() -> Vec<Stmt> {
         (e_str("YWT"), e_int(-28800)),
         (e_str("Z"), e_int(0)),
     ];
-    // An offset name (`+05:30`, #350) is a fixed zone of that offset, as `DateTimeZone` normalizes
-    // every offset spelling to it.
-    let mut body = vec![
-        s_if(
-            e_binop(e_binop(e_binop(e_call("strlen", vec![e_var("abbr")]), BinOp::StrictEq, e_int(6)), BinOp::And, e_binop(e_binop(e_call("substr", vec![e_var("abbr"), e_int(0), e_int(1)]), BinOp::StrictEq, e_str("+")), BinOp::Or, e_binop(e_call("substr", vec![e_var("abbr"), e_int(0), e_int(1)]), BinOp::StrictEq, e_str("-")))), BinOp::And, e_binop(e_call("substr", vec![e_var("abbr"), e_int(3), e_int(1)]), BinOp::StrictEq, e_str(":"))),
-            vec![
-                s_return(e_binop(e_binop(e_binop(e_call("intval", vec![e_call("substr", vec![e_var("abbr"), e_int(1), e_int(2)])]), BinOp::Mul, e_int(3600)), BinOp::Add, e_binop(e_call("intval", vec![e_call("substr", vec![e_var("abbr"), e_int(4), e_int(2)])]), BinOp::Mul, e_int(60))), BinOp::Mul, e_ternary(e_binop(e_call("substr", vec![e_var("abbr"), e_int(0), e_int(1)]), BinOp::StrictEq, e_str("+")), e_int(1), e_neg(e_int(1))))),
-            ],
-            vec![],
-            None,
-        ),
-        s_assign("key", e_call("strtoupper", vec![e_var("abbr")])),
-    ];
+    let mut body = vec![s_assign("key", e_call("strtoupper", vec![e_var("abbr")]))];
     for (name, offset) in entries {
         body.push(s_if(
             e_binop(e_var("key"), BinOp::StrictEq, name),
@@ -883,6 +841,7 @@ pub(super) fn restore_abbreviation(datetime_var: &str, zone_var: &str) -> Vec<St
         // reports `CEST` from format('e'), format('T') and getTimezone()->getName().
         s_prop_assign(e_this(), "timezone_name", e_var("zone")),
         s_prop_assign(e_this(), "__elephc_fixed_zone", e_bool(true)),
+        s_prop_assign(e_this(), "__elephc_initialized", e_bool(true)),
     ]
 }
 
@@ -4892,117 +4851,103 @@ pub(super) fn tz_list_abbreviations() -> Vec<Stmt> {
     ]
 }
 
-/// Reproduces `OFFSET_NAME_SRC` (#350).
-pub(super) fn offset_name() -> Vec<Stmt> {
+/// Reproduces the projection behind PHP's internal DateTime `__debugInfo()`.
+///
+/// The body projects user properties through an object-to-array cast in declaration order,
+/// drops every NUL-mangled visibility slot (the compiler's date backing storage and subclass
+/// internals), and appends `date`, `timezone_type` and `timezone`.
+/// `date` is formatted after switching to the object's own display zone, exactly like
+/// `format()`; the microseconds are zero-padded to six digits because `date()` has no `u`
+/// specifier. `timezone_type` is 1 for a fixed offset, 2 for a fixed abbreviation and 3 for a
+/// zone-database identifier; `__elephc_fixed_zone` decides between the last and the first two,
+/// and the leading sign distinguishes the offset spelling.
+pub(super) fn debug_info() -> Vec<Stmt> {
+    let key = |name: &str| e_str(name);
     vec![
-        s_assign("len", e_call("strlen", vec![e_var("text")])),
-        s_if(
-            e_binop(e_binop(e_var("len"), BinOp::Lt, e_int(2)), BinOp::Or, e_binop(e_var("len"), BinOp::Gt, e_int(6))),
+        // An object-to-array cast is the only projection that sees every
+        // user property on a DateTime subclass: `get_object_vars()` from a
+        // parent scope cannot be lowered safely for this receiver shape. The
+        // cast keys private/protected slots with NUL bytes, so filtering on a
+        // leading NUL drops the compiler's date backing storage together with
+        // subclass visibility internals while keeping public and dynamic
+        // properties in PHP's order.
+        s_assign("vars", e_cast(CastType::Array, e_this())),
+        s_assign("result", e_array(vec![])),
+        s_foreach(
+            e_var("vars"),
+            Some("k"),
+            "v",
             vec![
-                s_return(e_str("")),
+                s_if(
+                    e_binop(
+                        e_call("strpos", vec![e_var("k"), e_str("\0")]),
+                        BinOp::StrictEq,
+                        e_int(0),
+                    ),
+                    vec![s_continue(1)],
+                    Vec::new(),
+                    None,
+                ),
+                s_array_assign("result", e_var("k"), e_var("v")),
             ],
-            vec![],
-            None,
         ),
-        s_assign("sign", e_call("substr", vec![e_var("text"), e_int(0), e_int(1)])),
-        s_if(
-            e_binop(e_binop(e_var("sign"), BinOp::StrictNotEq, e_str("+")), BinOp::And, e_binop(e_var("sign"), BinOp::StrictNotEq, e_str("-"))),
-            vec![
-                s_return(e_str("")),
-            ],
-            vec![],
-            None,
-        ),
-        s_assign("digits", e_call("str_replace", vec![e_str(":"), e_str(""), e_call("substr", vec![e_var("text"), e_int(1)])])),
-        s_assign("count", e_call("strlen", vec![e_var("digits")])),
-        s_if(
-            e_binop(e_binop(e_var("count"), BinOp::StrictEq, e_int(0)), BinOp::Or, e_not(e_call("ctype_digit", vec![e_var("digits")]))),
-            vec![
-                s_return(e_str("")),
-            ],
-            vec![],
-            None,
-        ),
-        s_if(
-            e_binop(e_var("count"), BinOp::LtEq, e_int(2)),
-            vec![
-                s_assign("hours", e_var("digits")),
-                s_assign("minutes", e_str("00")),
-            ],
-            vec![
-            (e_binop(e_var("count"), BinOp::LtEq, e_int(4)), vec![
-                s_assign("hours", e_call("substr", vec![e_var("digits"), e_int(0), e_binop(e_var("count"), BinOp::Sub, e_int(2))])),
-                s_assign("minutes", e_call("substr", vec![e_var("digits"), e_binop(e_var("count"), BinOp::Sub, e_int(2))])),
-            ]),
-        ],
-            Some(vec![
-            s_return(e_str("")),
-        ]),
-        ),
-        s_if(
-            e_binop(e_call("strlen", vec![e_var("hours")]), BinOp::StrictEq, e_int(1)),
-            vec![
-                s_assign("hours", e_binop(e_str("0"), BinOp::Concat, e_var("hours"))),
-            ],
-            vec![],
-            None,
-        ),
-        s_return(e_binop(e_binop(e_binop(e_var("sign"), BinOp::Concat, e_var("hours")), BinOp::Concat, e_str(":")), BinOp::Concat, e_var("minutes"))),
-    ]
-}
-
-/// Reproduces `STRING_ZONE_SRC` (#350).
-pub(super) fn string_zone() -> Vec<Stmt> {
-    vec![
-        s_assign("text", e_call("rtrim", vec![e_var("datetime")])),
-        s_assign("len", e_call("strlen", vec![e_var("text")])),
-        s_if(
-            e_binop(e_var("len"), BinOp::Lt, e_int(2)),
-            vec![
-                s_return(e_str("")),
-            ],
-            vec![],
-            None,
-        ),
-        s_assign("last", e_call("substr", vec![e_var("text"), e_binop(e_var("len"), BinOp::Sub, e_int(1)), e_int(1)])),
-        s_if(
-            e_binop(e_binop(e_binop(e_var("last"), BinOp::StrictEq, e_str("Z")), BinOp::Or, e_binop(e_var("last"), BinOp::StrictEq, e_str("z"))), BinOp::And, e_call("ctype_digit", vec![e_call("substr", vec![e_var("text"), e_binop(e_var("len"), BinOp::Sub, e_int(2)), e_int(1)])])),
-            vec![
-                s_return(e_str("Z")),
-            ],
-            vec![],
-            None,
-        ),
-        s_assign("k", e_binop(e_var("len"), BinOp::Sub, e_int(1))),
-        s_while(e_binop(e_var("k"), BinOp::Gt, e_int(0)), vec![
-            s_assign("c", e_call("substr", vec![e_var("text"), e_var("k"), e_int(1)])),
-            s_if(
-                e_binop(e_binop(e_var("c"), BinOp::StrictNotEq, e_str(":")), BinOp::And, e_not(e_call("ctype_digit", vec![e_var("c")]))),
+        s_assign("saved", e_call("date_default_timezone_get", vec![])),
+        s_expr(e_call(
+            "date_default_timezone_set",
+            vec![e_self_call(
+                "__elephc_display_timezone",
                 vec![
-                    s_break(1),
+                    e_this_prop("timezone_name"),
+                    e_this_prop("__elephc_fixed_zone"),
                 ],
-                vec![],
-                None,
+            )],
+        )),
+        s_assign(
+            "date",
+            e_call("date", vec![e_str("Y-m-d H:i:s"), e_this_prop("timestamp")]),
+        ),
+        s_expr(e_call("date_default_timezone_set", vec![e_var("saved")])),
+        s_assign(
+            "us",
+            e_binop(e_str(""), BinOp::Concat, e_this_prop("microsecond")),
+        ),
+        s_while(
+            e_binop(e_call("strlen", vec![e_var("us")]), BinOp::Lt, e_int(6)),
+            vec![s_assign(
+                "us",
+                e_binop(e_str("0"), BinOp::Concat, e_var("us")),
+            )],
+        ),
+        s_assign(
+            "date",
+            e_binop(
+                e_binop(e_var("date"), BinOp::Concat, e_str(".")),
+                BinOp::Concat,
+                e_var("us"),
             ),
-            s_assign("k", e_binop(e_var("k"), BinOp::Sub, e_int(1))),
-        ]),
-        s_assign("c", e_call("substr", vec![e_var("text"), e_var("k"), e_int(1)])),
+        ),
+        s_assign("type", e_int(3)),
         s_if(
-            e_binop(e_binop(e_var("c"), BinOp::StrictNotEq, e_str("+")), BinOp::And, e_binop(e_var("c"), BinOp::StrictNotEq, e_str("-"))),
+            e_this_prop("__elephc_fixed_zone"),
             vec![
-                s_return(e_str("")),
+                s_assign("head", e_call("substr", vec![e_this_prop("timezone_name"), e_int(0), e_int(1)])),
+                s_if(
+                    e_binop(
+                        e_binop(e_var("head"), BinOp::StrictEq, e_str("+")),
+                        BinOp::Or,
+                        e_binop(e_var("head"), BinOp::StrictEq, e_str("-")),
+                    ),
+                    vec![s_assign("type", e_int(1))],
+                    Vec::new(),
+                    Some(vec![s_assign("type", e_int(2))]),
+                ),
             ],
-            vec![],
+            Vec::new(),
             None,
         ),
-        s_if(
-            e_not(e_call("str_contains", vec![e_call("substr", vec![e_var("text"), e_int(0), e_var("k")]), e_str(":")])),
-            vec![
-                s_return(e_str("")),
-            ],
-            vec![],
-            None,
-        ),
-        s_return(e_self_call("__elephc_offset_name", vec![e_call("substr", vec![e_var("text"), e_var("k")])])),
+        s_array_assign("result", key("date"), e_var("date")),
+        s_array_assign("result", key("timezone_type"), e_var("type")),
+        s_array_assign("result", key("timezone"), e_this_prop("timezone_name")),
+        s_return(e_var("result")),
     ]
 }

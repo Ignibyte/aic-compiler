@@ -499,8 +499,14 @@ impl Checker {
                 let bound_views = self.bind_foreach_views(
                     &arr_ty, key_var.as_deref(), value_var, *value_by_ref, env,
                 );
-                if *value_by_ref && (matches!(arr_ty, PhpType::Object(_))
-                    || (arr_ty == PhpType::Iterable && !boxed_iterable_source)) {
+                // FFI CData and FFI context objects accept `foreach (... as &$value)`: the
+                // prelude iterator keeps a writable CData view (CData) or iterates the empty
+                // aggregate (FFI), so there is no engine reference binding to reject.
+                let ffi_receiver = matches!(&arr_ty, PhpType::Object(name)
+                    if name.eq_ignore_ascii_case("FFI\\CData") || name.eq_ignore_ascii_case("FFI"));
+                if *value_by_ref && !ffi_receiver
+                    && (matches!(arr_ty, PhpType::Object(_))
+                        || (arr_ty == PhpType::Iterable && !boxed_iterable_source)) {
                     return Err(CompileError::new(
                         stmt.span,
                         "by-reference foreach over Iterator/IteratorAggregate objects or iterable-typed values is not supported; use an array source or remove &",
@@ -1417,6 +1423,10 @@ impl Checker {
         let mut reachable = true;
         // Every body checked here may be skipped, so the proofs it records stay inside it.
         let entry_proofs = self.begin_proof_scope();
+        // A nested statement list is its own block: a store in it is conditional for every
+        // binding made outside (`Checker::current_statement_block`).
+        self.statement_block_serial += 1;
+        let outer_block = std::mem::replace(&mut self.current_statement_block, self.statement_block_serial);
         for stmt in body {
             let selected_body = self.statement_selected_body_at_entry(stmt, env);
             let pending = self.pending_loop_exit_counts();
@@ -1432,6 +1442,7 @@ impl Checker {
             let terminal_body = selected_body.unwrap_or_else(|| std::slice::from_ref(stmt));
             reachable &= !self.body_cannot_fall_through(terminal_body);
         }
+        self.current_statement_block = outer_block;
         let exit_proofs = self.end_proof_scope(entry_proofs);
         self.body_exit_proofs = reachable.then_some(exit_proofs);
         (errors, reachable)

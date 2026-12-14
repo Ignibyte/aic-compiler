@@ -152,6 +152,11 @@ fn rewrite_property_ref_args(
             } else {
                 continue;
             };
+        // `$alias =& $object->property` makes the local share the property's reference cell.
+        // Rewriting the alias as the property place keeps that cell (and the typed write-back)
+        // instead of detaching the value into a plain local.
+        let mapped_place = alias_property_place(ctx, place_arg);
+        let place_arg = mapped_place.as_ref().unwrap_or(place_arg);
         if super::call_arg_coercion::is_native_selection_reference_argument(ctx, place_arg) {
             continue;
         }
@@ -379,6 +384,18 @@ fn element_layout_needs_refusal(element: &PhpType) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Maps a local that aliases `$object->property` to the property place for a call boundary.
+fn alias_property_place(ctx: &LoweringContext<'_, '_>, place: &Expr) -> Option<Expr> {
+    let ExprKind::Variable(name) = &place.kind else { return None; };
+    // A compiler-generated alias already IS the property's live reference cell. Mapping it
+    // back to the property would rewrite the same receiver a second time, and the inner
+    // scoped aliasing path retires its receiver snapshot before that outer write-back runs.
+    if crate::names::is_generated_local_name(name) {
+        return None;
+    }
+    ctx.property_ref_alias_sources.get(name).cloned()
 }
 
 /// Formats the `Class::$property` label php-src uses in typed-reference diagnostics.
@@ -1152,8 +1169,15 @@ pub(super) fn static_place_type(ctx: &LoweringContext<'_, '_>, expr: &Expr) -> O
         ExprKind::PropertyAccess { object, property } => {
             let class_name = place_object_class_name(ctx, object)?;
             let class_info = ctx.classes.get(class_name.as_str())?;
-            let (_, (_, property_ty)) = class_info.visible_property(property)?;
-            Some(normalize_value_php_type(property_ty.clone()))
+            if let Some((_, (_, property_ty))) = class_info.visible_property(property) {
+                return Some(normalize_value_php_type(property_ty.clone()));
+            }
+            // An undeclared property on a class that permits dynamic properties has no
+            // static layout. Its live Mixed cell can still be read, mutated through a
+            // hidden reference temporary, and assigned back.
+            (class_info.has_property_hash_storage()
+                || class_name.eq_ignore_ascii_case("stdClass"))
+            .then_some(PhpType::Mixed)
         }
         ExprKind::StaticPropertyAccess { receiver, property } => {
             // Class metadata retains the declared PHP array shape; the ordinary

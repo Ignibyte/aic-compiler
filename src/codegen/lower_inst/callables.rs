@@ -1156,8 +1156,11 @@ fn runtime_string_descriptor_cases_at_arity(
             .into_iter()
             .map(|case| case.case),
     );
-    cases.sort_by(|left, right| left.label.cmp(&right.label));
-    cases.dedup_by(|left, right| left.label == right.label);
+    // One entry may be spelled twice: the owner of a PHPDoc template's written name answers both
+    // `Box<mixed>::make` and `Box::make` (`push_static_method_case`), so a duplicate is the same
+    // entry under the same spelling.
+    cases.sort_by(|left, right| (&left.label, &left.php_name).cmp(&(&right.label, &right.php_name)));
+    cases.dedup_by(|left, right| left.label == right.label && left.php_name == right.php_name);
     // A declared `callable` never widens: its set is the program's functions, static methods and
     // literal builtin names, and a name outside it takes the runtime miss (the named Error).
     if cases.is_empty() && candidate_names.is_some() && ctx.declared_callable_candidates.is_none() {
@@ -1199,7 +1202,9 @@ fn runtime_extern_descriptor_cases(
 
     let mut cases = Vec::new();
     for decl in decls {
-        if !runtime_callable_name_is_reachable(&decl.name, candidate_names) {
+        if crate::ftp_prelude::hides_function(&ctx.module.class_infos, &decl.name)
+            || !runtime_callable_name_is_reachable(&decl.name, candidate_names)
+        {
             continue;
         }
         let wrapper_sig = crate::types::callable_wrapper_sig(&extern_decl_signature(decl));
@@ -1295,6 +1300,19 @@ fn runtime_builtin_descriptor_cases_at_arity(
         {
             continue;
         }
+        // Sodium's EIR lowering also forwards to prelude helpers. Without the injected
+        // sodium prelude there is no helper to wrap, and a callable-table entry would
+        // fail codegen on an unrelated eval host.
+        if elephc_builtin_contract::lookup(name)
+            .is_some_and(|contract| contract.module == elephc_builtin_contract::PhpModule::Sodium)
+            && !ctx
+                .module
+                .functions
+                .iter()
+                .any(|function| function.name.starts_with("__elephc_sodium_"))
+        {
+            continue;
+        }
         let Some(sig) = crate::types::first_class_callable_builtin_sig(name) else {
             continue;
         };
@@ -1338,6 +1356,7 @@ fn runtime_user_function_descriptor_cases(
         .filter(|function| {
             function.has_source_identity()
                 && !function.flags.is_main && !function.name.starts_with("_class_propinit_")
+                && !crate::ftp_prelude::hides_function(&ctx.module.class_infos, &function.name)
         })
         .collect::<Vec<_>>();
     let by_name = concrete_functions.iter()
@@ -2025,6 +2044,9 @@ pub(super) fn emit_runtime_callable_array_descriptor_value(
 }
 
 /// Materializes an instance-method descriptor selected from a mixed callable-array value.
+///
+/// The array resolves in the calling scope, like every other callable array: inside a class
+/// `preg_replace_callback('/x/', [$this, 'replace'], $s)` may name a private `replace`.
 pub(super) fn emit_runtime_mixed_instance_callable_array_descriptor_value(
     ctx: &mut FunctionContext<'_>,
     callable: ValueId,
@@ -2040,7 +2062,7 @@ pub(super) fn emit_runtime_mixed_instance_callable_array_descriptor_value(
         }
     }
 
-    let targets = runtime_array_instance_method_targets_for_descriptor(ctx);
+    let (targets, _) = scoped_array_descriptor_inventory(ctx);
     if targets.is_empty() {
         return Err(CodegenIrError::unsupported(format!(
             "{} for runtime mixed callable array with no instance descriptor targets",
@@ -2069,13 +2091,15 @@ pub(super) fn emit_runtime_mixed_instance_callable_array_descriptor_value(
 }
 
 /// Selects a callable descriptor from a mixed callable-array value.
+///
+/// PHP resolves the array in the calling scope, so inside a class it may name a method only
+/// that class can call (`set_error_handler([$this, 'onError'])` with a private `onError`).
 fn emit_mixed_callable_array_descriptor_value(
     ctx: &mut FunctionContext<'_>,
     callable: ValueId,
     op_name: &str,
 ) -> Result<()> {
-    let instance_targets = runtime_array_instance_method_targets_for_descriptor(ctx);
-    let static_cases = runtime_static_method_descriptor_cases(ctx, None);
+    let (instance_targets, static_cases) = scoped_array_descriptor_inventory(ctx);
     if instance_targets.is_empty() && static_cases.is_empty() {
         return Err(CodegenIrError::unsupported(format!(
             "{} for runtime mixed callable array with no descriptor targets",
@@ -2114,13 +2138,14 @@ fn emit_mixed_callable_array_descriptor_value(
     Ok(())
 }
 
-/// Selects a callable descriptor from a string-only static callable-array value.
+/// Selects a callable descriptor from a string-only static callable-array value, in the
+/// calling scope like the mixed form.
 fn emit_string_callable_array_descriptor_value(
     ctx: &mut FunctionContext<'_>,
     callable: ValueId,
     op_name: &str,
 ) -> Result<()> {
-    let static_cases = runtime_static_method_descriptor_cases(ctx, None);
+    let (_, static_cases) = scoped_array_descriptor_inventory(ctx);
     if static_cases.is_empty() {
         return Err(CodegenIrError::unsupported(format!(
             "{} for runtime string callable array with no static targets",
@@ -2290,7 +2315,10 @@ fn runtime_static_method_descriptor_cases_with_scope(
             }
             let method_key = php_symbol_key(method_name);
             let php_name = format!("{}::{}", class_name, method_name);
-            if !runtime_callable_name_is_reachable(&php_name, candidate_names) {
+            let alias_reachable = owned_php_class_name(ctx, class_name).is_some_and(|visible| {
+                runtime_callable_name_is_reachable(&format!("{}::{}", visible, method_name), candidate_names)
+            });
+            if !runtime_callable_name_is_reachable(&php_name, candidate_names) && !alias_reachable {
                 continue;
             }
             let impl_class = method_info
@@ -2321,7 +2349,7 @@ fn runtime_static_method_descriptor_cases_with_scope(
             .shared
             .runtime_static_method_descriptor_case(&php_name)
         {
-            cases.push(case);
+            push_static_method_case(ctx, &mut cases, case);
             continue;
         }
         let Ok(entry_label) = emit_static_method_descriptor_entry_wrapper(
@@ -2370,10 +2398,37 @@ fn runtime_static_method_descriptor_cases_with_scope(
             case,
         };
         if !scoped { ctx.shared.cache_runtime_static_method_descriptor_case(&static_case); }
-        cases.push(static_case);
+        push_static_method_case(ctx, &mut cases, static_case);
     }
     if !scoped { ctx.shared.cache_runtime_static_method_descriptor_cases(candidate_names, &cases); }
     cases
+}
+
+/// Returns the PHP-visible name `class_name` answers by-name lookups for, when it owns one
+/// (`ClassInfo::owns_php_name`, an instantiation of a PHPDoc template).
+fn owned_php_class_name(ctx: &FunctionContext<'_>, class_name: &str) -> Option<String> {
+    ctx.module
+        .class_infos
+        .get(class_name)
+        .filter(|info| info.owns_php_name)
+        .and_then(|info| info.php_name.clone())
+}
+
+/// Adds a static-method case, followed by the same case under the class's written name when
+/// the class owns that name, so `['Box', 'make']` and `'Box::make'` select the owner's method.
+fn push_static_method_case(
+    ctx: &FunctionContext<'_>,
+    cases: &mut Vec<callable_dispatch::RuntimeStaticMethodCallableCase>,
+    case: callable_dispatch::RuntimeStaticMethodCallableCase,
+) {
+    let alias = owned_php_class_name(ctx, &case.class_name).map(|visible| {
+        let mut alias = case.clone();
+        alias.case.php_name = Some(format!("{}::{}", visible, case.method_name));
+        alias.class_name = visible;
+        alias
+    });
+    cases.push(case);
+    cases.extend(alias);
 }
 
 /// Collects public instance-method targets that can receive this positional shape.
@@ -3473,7 +3528,7 @@ mod descriptor_producer_tests {
 }
 
 /// Emits a normalized boxed Mixed argument container for descriptor invokers.
-fn emit_normalized_invoker_arg_container(
+pub(in crate::codegen::lower_inst) fn emit_normalized_invoker_arg_container(
     ctx: &mut FunctionContext<'_>,
     arg_container: ValueId,
     emit_receiver_mixed_markers: bool,

@@ -14,6 +14,7 @@
 
 use crate::codegen_support::{emit::Emitter, platform::Arch};
 use crate::codegen_support::abi;
+use crate::codegen_support::fd_tables::{self, FdTable};
 
 /// stream_get_meta_data: build the metadata hash for a stream descriptor.
 /// Input:  AArch64 x0 = descriptor / x86_64 rdi = descriptor
@@ -63,6 +64,8 @@ pub fn emit_stream_get_meta_data(emitter: &mut Emitter, user_stream_wrapper: boo
         emitter.instruction("str x0, [sp, #32]");                               // save the wrapper EOF flag
         emit_set_bool_slot(emitter, "_meta_key_eof", 3, 32);
         emitter.instruction("ldr w11, [sp, #64]");                              // reload the wrapper kind
+        emitter.instruction("cmp w11, #3");                                     // PostgreSQL socket view?
+        emitter.instruction("b.eq __rt_sgmd_pgsql");                            // return native socket metadata
         emitter.instruction("cmp w11, #0");                                     // generic user wrapper?
         emitter.instruction("b.eq __rt_sgmd_synth_generic");                    // use the user-space metadata shape
         emitter.instruction("cmp w11, #1");                                     // direct zip:// wrapper?
@@ -75,6 +78,13 @@ pub fn emit_stream_get_meta_data(emitter: &mut Emitter, user_stream_wrapper: boo
         emit_set_bool_const(emitter, "_meta_key_seekable", 8, 1);
         emit_set_wrapper_str_aarch64(emitter, "_meta_key_uri", 3, "_zip_stream_uri", 8, "_zip_stream_uri_len");
         emitter.instruction("b __rt_sgmd_synth_done");                          // return the completed hash
+
+        emitter.label("__rt_sgmd_pgsql");
+        emit_set_str_const(emitter, "_meta_key_stream_type", 11, "_meta_stype_pgsql", 15);
+        emit_set_str_const(emitter, "_meta_key_mode", 4, "_meta_mode_r", 1);
+        emit_set_int_const(emitter, "_meta_key_unread_bytes", 12);
+        emit_set_bool_const(emitter, "_meta_key_seekable", 8, 0);
+        emitter.instruction("b __rt_sgmd_synth_done");                          // return the PostgreSQL metadata hash
 
         emitter.label("__rt_sgmd_synth_generic");
         emit_set_str_const(emitter, "_meta_key_stream_type", 11, "_meta_stype_userspace", 10);
@@ -149,13 +159,10 @@ pub fn emit_stream_get_meta_data(emitter: &mut Emitter, user_stream_wrapper: boo
 
     // -- end-of-file flag from the _eof_flags table --
     emitter.instruction("ldr x0, [sp, #0]");                                    // reload the stream descriptor
-    emitter.instruction("mov x10, #0");                                         // a descriptor with no eof-flag slot reports eof = false
-    crate::codegen_support::fd_tables::emit_branch_if_fd_out_of_eof_flags(emitter, "x0", "__rt_sgmd_eof_done");
-    abi::emit_symbol_address(emitter, "x9", "_eof_flags");                      // load page of the EOF flag table
-    emitter.instruction("ldrb w10, [x9, x0]");                                  // load _eof_flags[fd]
+    fd_tables::emit_fd_slot_address(emitter, FdTable::EofFlags, "x0", "x9", "x10");
+    emitter.instruction("ldrb w10, [x9]");                                      // load _eof_flags[fd] (0 past the table)
     emitter.instruction("cmp w10, #0");                                         // has end-of-file been observed?
     emitter.instruction("cset x10, ne");                                        // eof = 1 when the flag byte is set
-    emitter.label("__rt_sgmd_eof_done");
     emitter.instruction("str x10, [sp, #32]");                                  // save the eof flag
 
     // -- create the metadata hash (capacity 16, value type = mixed) --
@@ -290,6 +297,8 @@ fn emit_stream_get_meta_data_linux_x86_64(emitter: &mut Emitter, user_stream_wra
         emitter.instruction("mov QWORD PTR [rbp - 40], rax");                   // save the wrapper EOF flag
         emit_set_bool_slot_x86(emitter, "_meta_key_eof", 3, 40);
         emitter.instruction("mov rax, QWORD PTR [rbp - 80]");                   // reload the wrapper kind
+        emitter.instruction("cmp rax, 3");                                      // PostgreSQL socket view?
+        emitter.instruction("je __rt_sgmd_pgsql_x86");                          // return native socket metadata
         emitter.instruction("test rax, rax");                                   // generic user wrapper?
         emitter.instruction("jz __rt_sgmd_synth_generic_x86");                  // use the user-space metadata shape
         emitter.instruction("cmp rax, 1");                                      // direct zip:// wrapper?
@@ -302,6 +311,13 @@ fn emit_stream_get_meta_data_linux_x86_64(emitter: &mut Emitter, user_stream_wra
         emit_set_bool_const_x86(emitter, "_meta_key_seekable", 8, 1);
         emit_set_wrapper_str_x86(emitter, "_meta_key_uri", 3, "_zip_stream_uri", 8, "_zip_stream_uri_len");
         emitter.instruction("jmp __rt_sgmd_synth_done_x86");                    // return the completed hash
+
+        emitter.label("__rt_sgmd_pgsql_x86");
+        emit_set_str_const_x86(emitter, "_meta_key_stream_type", 11, "_meta_stype_pgsql", 15);
+        emit_set_str_const_x86(emitter, "_meta_key_mode", 4, "_meta_mode_r", 1);
+        emit_set_int_const_x86(emitter, "_meta_key_unread_bytes", 12);
+        emit_set_bool_const_x86(emitter, "_meta_key_seekable", 8, 0);
+        emitter.instruction("jmp __rt_sgmd_synth_done_x86");                    // return the PostgreSQL metadata hash
 
         emitter.label("__rt_sgmd_synth_generic_x86");
         emit_set_str_const_x86(emitter, "_meta_key_stream_type", 11, "_meta_stype_userspace", 10);
@@ -373,14 +389,11 @@ fn emit_stream_get_meta_data_linux_x86_64(emitter: &mut Emitter, user_stream_wra
 
     // -- end-of-file flag from the _eof_flags table --
     emitter.instruction("mov rdi, QWORD PTR [rbp - 8]");                        // reload the stream descriptor
-    emitter.instruction("xor r11d, r11d");                                      // a descriptor with no eof-flag slot reports eof = false
-    crate::codegen_support::fd_tables::emit_branch_if_fd_out_of_eof_flags(emitter, "rdi", "__rt_sgmd_eof_done_x86");
-    abi::emit_symbol_address(emitter, "r10", "_eof_flags");                     // address of the EOF flag table
-    emitter.instruction("movzx r11, BYTE PTR [r10 + rdi]");                     // load _eof_flags[fd]
+    fd_tables::emit_fd_slot_address(emitter, FdTable::EofFlags, "rdi", "r10", "r11");
+    emitter.instruction("movzx r11, BYTE PTR [r10]");                           // load _eof_flags[fd] (0 past the table)
     emitter.instruction("test r11, r11");                                       // has end-of-file been observed?
     emitter.instruction("setne r11b");                                          // eof = 1 when the flag byte is set
     emitter.instruction("movzx r11, r11b");                                     // widen the eof flag to a full word
-    emitter.label("__rt_sgmd_eof_done_x86");
     emitter.instruction("mov QWORD PTR [rbp - 40], r11");                       // save the eof flag
 
     // -- create the metadata hash (capacity 16, value type = mixed) --

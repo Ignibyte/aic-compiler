@@ -374,17 +374,17 @@ fn guard_dynamic_method_slot(
     abi::emit_load_from_address(ctx.emitter, class_id_reg, receiver_reg, 0);
     abi::emit_symbol_address(ctx.emitter, table_reg, table);
     if arm {
-        ctx.emitter.instruction(&format!(                                        // load the receiving class's source vtable
+        ctx.emitter.instruction(&format!(                                       // load the receiving class's source vtable
             "ldr {table_reg}, [{table_reg}, {class_id_reg}, lsl #3]"
         ));
     } else {
-        ctx.emitter.instruction(&format!(                                        // load the receiving class's source vtable
+        ctx.emitter.instruction(&format!(                                       // load the receiving class's source vtable
             "mov {table_reg}, QWORD PTR [{table_reg} + {class_id_reg} * 8]"
         ));
     }
     abi::emit_load_from_address(ctx.emitter, table_reg, table_reg, slot * 8);
     if arm {
-        ctx.emitter.instruction(&format!("cbnz {table_reg}, {present}"));      // a populated slot keeps the normal dispatch
+        ctx.emitter.instruction(&format!("cbnz {table_reg}, {present}"));       // a populated slot keeps the normal dispatch
     } else {
         ctx.emitter.instruction(&format!("test {table_reg}, {table_reg}"));     // a populated slot keeps the normal dispatch
         ctx.emitter.instruction(&format!("jnz {present}"));                     // a populated slot keeps the normal dispatch
@@ -516,6 +516,13 @@ pub(super) fn class_is_same_or_subclass(
     false
 }
 
+/// Returns whether a class's emitted `__toString` can reach the optional elephc-phar bridge.
+fn phar_archive_helper_class(ctx: &FunctionContext<'_>, class_name: &str) -> bool {
+    let key = class_name.trim_start_matches('\\').to_ascii_lowercase();
+    matches!(key.as_str(), "phar" | "phardata" | "pharfileinfo")
+        || class_is_same_or_subclass(ctx, class_name, "Phar")
+}
+
 /// Collects concrete class-method candidates for a boxed `Mixed` receiver.
 pub(super) fn mixed_method_candidates(
     ctx: &FunctionContext<'_>,
@@ -536,6 +543,14 @@ fn method_candidates(
     let class_names = ctx.module.class_infos.keys().cloned().collect::<Vec<_>>();
     let mut candidates = Vec::new();
     for class_name in class_names {
+        // `Phar::__toString` reaches the optional elephc-phar bridge. A program that never
+        // uses Phar does not link that bridge, so including the builtin class in a shared
+        // `Mixed` string ladder would leave an undefined symbol at link time.
+        if !ctx.module.required_runtime_features.phar_archive
+            && phar_archive_helper_class(ctx, &class_name)
+        {
+            continue;
+        }
         if let Some(ancestor) = ancestor {
             if !class_is_same_or_subclass(ctx, &class_name, ancestor) {
                 continue;

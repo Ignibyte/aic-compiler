@@ -114,28 +114,7 @@ pub(crate) fn runtime_trivia(source: &[u8]) -> Option<(Trivia, usize)> {
     trivia::<true>(source, true)
 }
 
-/// Returns the leading trivia length in PHP source: a line comment also ends at `\r` or before
-/// `?>`, which the scanner then reads as a close tag (fork, #152).
-#[inline]
-pub fn compiler_php_trivia_len(source: &[u8]) -> usize {
-    let mut len = 0;
-    while let Some(&byte) = source.get(len) {
-        if byte.is_ascii_whitespace() {
-            len += 1;
-        } else if matches!(byte, b'/' | b'#') {
-            let Some((_, step)) = trivia::<true>(&source[len..], false) else {
-                break;
-            };
-            len += step;
-        } else {
-            break;
-        }
-    }
-    len
-}
-
-/// Returns the leading trivia length with the compiler's source rules: a line comment runs to
-/// `\n` and keeps `?>` as text (`.lfc` source).
+/// Returns the leading trivia length with the compiler's source rules.
 #[inline]
 pub fn compiler_trivia_len(source: &[u8]) -> usize {
     let mut len = 0;

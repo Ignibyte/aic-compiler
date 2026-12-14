@@ -166,14 +166,17 @@ fn dummy_check_result() -> CheckResult {
         boxed_reference_promotion_sites: HashMap::new(),
         buffer_read_sites: Default::default(),
         scalar_guard_arg_sites: Default::default(),
+        branch_boxed_store_sites: Default::default(),
         first_class_builtin_call_types: HashMap::new(),
         loop_storage_types: HashMap::new(),
         string_incdec_locals: Default::default(),
+        typed_scalar_store_sites: Default::default(),
         local_bind_kill_sites: Default::default(),
         local_ref_detach_sites: Default::default(),
         local_retype_sites: Default::default(),
         mixed_storage_store_sites: Default::default(),
         sparse_key_write_sites: Default::default(),
+        array_layout_change_sites: Default::default(),
         promotable_arrays: Default::default(),
     }
 }
@@ -202,6 +205,8 @@ fn class_info(_class_name: &str) -> ClassInfo {
         class_id: 1,
         declaration_span: crate::span::Span::dummy(),
         is_internal: false,
+        php_name: None,
+        owns_php_name: false,
         parent: None,
         is_abstract: false,
         is_final: false,
@@ -288,7 +293,7 @@ fn lower_program(program: Program) -> String {
     let module = crate::ir_lower::lower_program(&program, &check_result, target, false)
         .expect("synthetic AST should lower to valid EIR");
     let text = print_module(&module);
-    assert!(text.contains("function main"), "expected main function in {text}");
+    assert!(text.contains("function {main}"), "expected main function in {text}");
     text
 }
 
@@ -417,7 +422,7 @@ fn lowers_every_expr_variant_smoke() {
         .map(|expr| stmt(StmtKind::ExprStmt(expr)))
         .collect();
     let text = lower_program(program);
-    assert!(text.contains("function main"), "unexpected empty EIR: {text}");
+    assert!(text.contains("function {main}"), "unexpected empty EIR: {text}");
 }
 
 /// Verifies statement variants lower without panicking and produce valid EIR.
@@ -562,7 +567,7 @@ fn lowers_every_stmt_variant_smoke() {
 
     for statement in program {
         let text = lower_program(vec![statement]);
-        assert!(text.contains("function main"), "unexpected empty EIR: {text}");
+        assert!(text.contains("function {main}"), "unexpected empty EIR: {text}");
     }
 }
 

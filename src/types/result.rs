@@ -258,6 +258,12 @@ pub struct CheckResult {
     /// expressions whose declared scalar return, can throw `TypeError` at run time, kept
     /// observable by the post-typecheck optimizer.
     pub scalar_guard_arg_sites: HashSet<Span>,
+    /// Store sites that box a local on ONE path of a branch while the path that skips the store
+    /// keeps a concrete value (`Checker::regex_output_rebind_sites`). A subset of the
+    /// `mixed_storage_store_sites` keys. The post-typecheck optimizer keeps the code after such
+    /// a branch out of its arms: it was checked against `mixed`, which the skipping path does
+    /// not hold.
+    pub branch_boxed_store_sites: HashSet<Span>,
     /// See `Checker::first_class_builtin_call_types`.
     pub first_class_builtin_call_types: HashMap<Span, PhpType>,
     /// Fixed-point array-local storage contracts keyed by function-like scope and loop span.
@@ -265,6 +271,11 @@ pub struct CheckResult {
     /// `(function-like scope, local name)` pairs for `string` locals that are a `++`/`--`
     /// target, so EIR lowering can give them boxed `Mixed` storage from their first store.
     pub string_incdec_locals: HashSet<(String, String)>,
+    /// `(local name, value span)` of each store into a declared `int`, `float`, `string` or
+    /// `bool` local that binds like a parameter of that type, with the declared type; a `++`/`--`
+    /// of a declared `int` local is keyed by its own span. EIR lowering converts or checks
+    /// exactly these stores (`Checker::record_declared_scalar_store`).
+    pub typed_scalar_store_sites: HashMap<(String, Span), PhpType>,
     /// The `unset()` arguments whose local binding the checker killed, as span -> the SET of local
     /// NAMES killed at that position, so EIR lowering abandons the old frame slot (after releasing
     /// its value) instead of null-storing into it.
@@ -324,6 +335,10 @@ pub struct CheckResult {
     /// a non-empty packed array, as span -> the SET of local NAMES written there. Keyed like
     /// `local_bind_kill_sites`; the decision is idempotent, so post-typecheck clones need no veto.
     pub sparse_key_write_sites: HashMap<Span, HashSet<String>>,
+    /// Key-preserving sort calls (`asort`, `ksort` with a string flag, ...) whose packed receiver
+    /// the checker retyped as an int-keyed hash, as call span -> the locals sharing that cell.
+    /// Lowering promotes the list to a hash at exactly these calls and nowhere else.
+    pub array_layout_change_sites: HashMap<Span, HashSet<String>>,
     /// Typed scalar packed locals that may be promoted to a hash at run time; see
     /// [`PromotableArrays`].
     pub promotable_arrays: PromotableArrays,
